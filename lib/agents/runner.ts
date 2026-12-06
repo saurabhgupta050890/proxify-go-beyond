@@ -7,6 +7,7 @@ import {
   generateLearningPathAgent,
   mergeRefreshedSteps,
 } from "@/lib/agents/generate-path";
+import { logAgentError, logAgentInfo } from "@/lib/agents/logger";
 import { type ResumeFileInput } from "@/lib/agents/types";
 import {
   createJob,
@@ -52,12 +53,21 @@ function formatExtractionSummary(
 }
 
 async function runTextExtractionJob(jobId: string, text: string): Promise<void> {
+  const startedAt = Date.now();
+  logAgentInfo("job.start", { jobId, type: "extract_text" });
+
   try {
     await updateJob(jobId, {
       status: "running",
       stage: "Starting skill extraction agent...",
       progress: 10,
     });
+
+    const existingJob = await getJobById(jobId);
+    const savedCheckpoint =
+      existingJob?.checkpoint?.kind === "extraction"
+        ? existingJob.checkpoint
+        : undefined;
 
     const store = await readStore();
     const taxonomy = getTaxonomySkills();
@@ -67,7 +77,13 @@ async function runTextExtractionJob(jobId: string, text: string): Promise<void> 
       async (stage, progress) => {
         await updateJob(jobId, { stage, progress });
       },
-      store.skills
+      store.skills,
+      {
+        checkpoint: savedCheckpoint,
+        onCheckpoint: async (checkpoint) => {
+          await updateJob(jobId, { checkpoint });
+        },
+      }
     );
 
     const { added, updated, skipped } = await upsertSkills(candidates);
@@ -76,6 +92,7 @@ async function runTextExtractionJob(jobId: string, text: string): Promise<void> 
       status: "completed",
       stage: "Completed",
       progress: 100,
+      checkpoint: undefined,
       extractedSkillIds: [
         ...added.map((s) => s.id),
         ...updated.map((s) => s.id),
@@ -86,7 +103,21 @@ async function runTextExtractionJob(jobId: string, text: string): Promise<void> 
         skipped.length
       ),
     });
+
+    logAgentInfo("job.complete", {
+      jobId,
+      type: "extract_text",
+      durationMs: Date.now() - startedAt,
+      added: added.length,
+      upgraded: updated.length,
+      skipped: skipped.length,
+    });
   } catch (error) {
+    logAgentError("job.failed", error, {
+      jobId,
+      type: "extract_text",
+      durationMs: Date.now() - startedAt,
+    });
     await updateJob(jobId, {
       status: "failed",
       stage: "Extraction failed",
@@ -99,6 +130,13 @@ async function runResumeExtractionJob(
   jobId: string,
   file: ResumeFileInput
 ): Promise<void> {
+  const startedAt = Date.now();
+  logAgentInfo("job.start", {
+    jobId,
+    type: "extract_resume",
+    fileName: file.name,
+  });
+
   try {
     await updateJob(jobId, {
       status: "running",
@@ -112,6 +150,12 @@ async function runResumeExtractionJob(
       );
     }
 
+    const existingJob = await getJobById(jobId);
+    const savedCheckpoint =
+      existingJob?.checkpoint?.kind === "extraction"
+        ? existingJob.checkpoint
+        : undefined;
+
     const store = await readStore();
     const taxonomy = getTaxonomySkills();
     const candidates = await extractSkillsFromResumeAgent(
@@ -120,7 +164,13 @@ async function runResumeExtractionJob(
       async (stage, progress) => {
         await updateJob(jobId, { stage, progress });
       },
-      store.skills
+      store.skills,
+      {
+        checkpoint: savedCheckpoint,
+        onCheckpoint: async (checkpoint) => {
+          await updateJob(jobId, { checkpoint });
+        },
+      }
     );
 
     const { added, updated, skipped } = await upsertSkills(candidates);
@@ -129,6 +179,7 @@ async function runResumeExtractionJob(
       status: "completed",
       stage: "Completed",
       progress: 100,
+      checkpoint: undefined,
       extractedSkillIds: [
         ...added.map((s) => s.id),
         ...updated.map((s) => s.id),
@@ -140,7 +191,23 @@ async function runResumeExtractionJob(
         file.name
       ),
     });
+
+    logAgentInfo("job.complete", {
+      jobId,
+      type: "extract_resume",
+      fileName: file.name,
+      durationMs: Date.now() - startedAt,
+      added: added.length,
+      upgraded: updated.length,
+      skipped: skipped.length,
+    });
   } catch (error) {
+    logAgentError("job.failed", error, {
+      jobId,
+      type: "extract_resume",
+      fileName: file.name,
+      durationMs: Date.now() - startedAt,
+    });
     await updateJob(jobId, {
       status: "failed",
       stage: "Resume extraction failed",
@@ -168,6 +235,13 @@ async function runLearningPathJob(
     targetTimeline?: string;
   }
 ): Promise<void> {
+  const startedAt = Date.now();
+  logAgentInfo("job.start", {
+    jobId,
+    type: "generate_path",
+    goalType: goalInput.goalType,
+  });
+
   try {
     await updateJob(jobId, {
       status: "running",
@@ -182,6 +256,12 @@ async function runLearningPathJob(
       );
     }
 
+    const existingJob = await getJobById(jobId);
+    const savedCheckpoint =
+      existingJob?.checkpoint?.kind === "learning_path"
+        ? existingJob.checkpoint
+        : undefined;
+
     const skillsSnapshotAt = getLatestSkillsTimestamp(store.skills);
     const taxonomy = getTaxonomySkills();
     const generated = await generateLearningPathAgent(
@@ -189,6 +269,10 @@ async function runLearningPathJob(
         ...goalInput,
         currentSkills: store.skills,
         taxonomy,
+        checkpoint: savedCheckpoint,
+        onCheckpoint: async (checkpoint) => {
+          await updateJob(jobId, { checkpoint });
+        },
       },
       async (stage, progress) => {
         await updateJob(jobId, { stage, progress });
@@ -209,10 +293,24 @@ async function runLearningPathJob(
       status: "completed",
       stage: "Completed",
       progress: 100,
+      checkpoint: undefined,
       resultPathId: createdPath.id,
       resultSummary: `Built ${createdPath.steps.length}-step path for "${createdPath.goalTitle}"`,
     });
+
+    logAgentInfo("job.complete", {
+      jobId,
+      type: "generate_path",
+      pathId: createdPath.id,
+      stepsCount: createdPath.steps.length,
+      durationMs: Date.now() - startedAt,
+    });
   } catch (error) {
+    logAgentError("job.failed", error, {
+      jobId,
+      type: "generate_path",
+      durationMs: Date.now() - startedAt,
+    });
     await updateJob(jobId, {
       status: "failed",
       stage: "Learning path generation failed",
@@ -225,6 +323,9 @@ async function runRefreshLearningPathJob(
   jobId: string,
   pathId: string
 ): Promise<void> {
+  const startedAt = Date.now();
+  logAgentInfo("job.start", { jobId, type: "refresh_path", pathId });
+
   try {
     await updateJob(jobId, {
       status: "running",
@@ -260,6 +361,12 @@ async function runRefreshLearningPathJob(
         .map((sub) => `${s.targetSkill}: ${sub.title}`)
     );
 
+    const existingJob = await getJobById(jobId);
+    const savedCheckpoint =
+      existingJob?.checkpoint?.kind === "learning_path"
+        ? existingJob.checkpoint
+        : undefined;
+
     const skillsSnapshotAt = getLatestSkillsTimestamp(store.skills);
     const taxonomy = getTaxonomySkills();
     const generated = await generateLearningPathAgent(
@@ -269,6 +376,10 @@ async function runRefreshLearningPathJob(
         goalType: existingPath.goalType,
         currentSkills: store.skills,
         taxonomy,
+        checkpoint: savedCheckpoint,
+        onCheckpoint: async (checkpoint) => {
+          await updateJob(jobId, { checkpoint });
+        },
         ...(completedModules.length > 0 || completedSubStepTitles.length > 0
           ? {
               existingProgress: {
@@ -299,10 +410,26 @@ async function runRefreshLearningPathJob(
       status: "completed",
       stage: "Completed",
       progress: 100,
+      checkpoint: undefined,
       resultPathId: updatedPath.id,
       resultSummary: `Refreshed "${updatedPath.goalTitle}" with your latest skills (${updatedPath.steps.length} modules)`,
     });
+
+    logAgentInfo("job.complete", {
+      jobId,
+      type: "refresh_path",
+      pathId: updatedPath.id,
+      stepsCount: updatedPath.steps.length,
+      preservedCompletedModules: completedModules.length,
+      durationMs: Date.now() - startedAt,
+    });
   } catch (error) {
+    logAgentError("job.failed", error, {
+      jobId,
+      type: "refresh_path",
+      pathId,
+      durationMs: Date.now() - startedAt,
+    });
     await updateJob(jobId, {
       status: "failed",
       stage: "Path refresh failed",
@@ -390,11 +517,19 @@ export async function retryAgentJob(
 
   const updated = await updateJob(jobId, {
     status: "queued",
-    stage: "Re-queued...",
+    stage: job.checkpoint
+      ? "Re-queued (resuming from saved checkpoint)..."
+      : "Re-queued...",
     progress: 5,
     error: undefined,
   });
   if (!updated) return null;
+
+  logAgentInfo("job.retry", {
+    jobId: updated.id,
+    type: updated.type,
+    hasCheckpoint: Boolean(updated.checkpoint),
+  });
 
   const payload = updated.retryPayload ?? {};
   if (updated.type === "extract_text" && typeof payload.text === "string") {

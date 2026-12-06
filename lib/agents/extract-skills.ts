@@ -2,10 +2,26 @@ import { Output, generateText } from "ai";
 import { z } from "zod";
 
 import {
-  AGENT_MAX_RETRIES,
   AGENT_TIMEOUTS,
+  EXTRACTION_CHUNK_OVERLAP_CHARS,
+  EXTRACTION_CHUNK_TARGET_CHARS,
+  EXTRACTION_CHUNK_THRESHOLD_CHARS,
+  getAgentReasoningLevel,
   getGeminiModel,
+  getGeminiModelId,
+  getStageTimeoutMs,
 } from "@/lib/agents/config";
+import {
+  type TokenUsageSummary,
+  extractTokenUsage,
+  logAgentComm,
+  logAgentError,
+  logAgentInfo,
+} from "@/lib/agents/logger";
+import {
+  type RateLimitWaitInfo,
+  executeWithRateLimit,
+} from "@/lib/agents/rate-limit";
 import {
   type AgentProgressCallback,
   type ExtractedSkillCandidate,
@@ -19,6 +35,7 @@ import {
 } from "@/lib/taxonomy";
 import {
   DEFAULT_SKILL_LEVEL,
+  type ExtractionJobCheckpoint,
   type SkillEntry,
   type SkillLevel,
   type SkillSource,
@@ -52,7 +69,7 @@ const extractedSkillItemSchema = z.object({
   evidence: z
     .string()
     .describe(
-      "Short factual reference to where the skill appears in the source text and any duration/project context."
+      "Ultra-brief factual reference (<= 12 words, e.g. '4 yrs across 2 backend roles') to where the skill appears."
     ),
 });
 
@@ -168,6 +185,7 @@ function buildExtractionSystemPrompt(): string {
     "",
     "STRICT RULES:",
     "1. Grounding (NEVER invent skills): Extract only real-world technical skills (languages, frameworks, cloud/DevOps, databases, AI/data, testing, tools, architecture) and professional non-technical skills (e.g., Agile, Scrum, Project Management, Technical Leadership, Stakeholder Management, Mentoring, Product Strategy, UX Research) that are explicitly mentioned in the text.",
+    "   - Keep `evidence` ultra-brief (<= 12 words, e.g. '4 yrs across 2 backend roles' or 'Listed in core skills section').",
     "   - NEVER infer unmentioned parent or sibling skills (e.g., do NOT add JavaScript just because React is mentioned unless JavaScript is written; do NOT add SQL just because PostgreSQL is mentioned unless SQL is written).",
     "   - NEVER extract non-skills such as company names, cities, university degrees, job titles alone, or generic adjectives ('hard-working', 'fast learner').",
     "   - If no real-world skills appear in the text, return { skills: [] }.",
@@ -186,12 +204,109 @@ function buildExtractionSystemPrompt(): string {
   ].join("\n");
 }
 
+/**
+ * Splits long multi-page Markdown/text into overlapping chunks along heading or
+ * paragraph boundaries while keeping typical resumes (<= thresholdChars) intact.
+ */
+export function splitContentIntoChunks(
+  text: string,
+  thresholdChars: number = EXTRACTION_CHUNK_THRESHOLD_CHARS,
+  targetChars: number = EXTRACTION_CHUNK_TARGET_CHARS,
+  overlapChars: number = EXTRACTION_CHUNK_OVERLAP_CHARS
+): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length <= thresholdChars) return [trimmed];
+
+  const safeTarget = Math.max(200, targetChars);
+  const safeOverlap = Math.max(0, Math.min(overlapChars, Math.floor(safeTarget / 3)));
+  const minBreakOffset = Math.floor(safeTarget * 0.5);
+
+  const chunks: string[] = [];
+  let start = 0;
+
+  while (start < trimmed.length) {
+    if (trimmed.length - start <= safeTarget) {
+      const tail = trimmed.slice(start).trim();
+      if (tail) chunks.push(tail);
+      break;
+    }
+
+    const windowSlice = trimmed.slice(start, start + safeTarget);
+    let breakAt = windowSlice.lastIndexOf("\n#");
+    if (breakAt < minBreakOffset) {
+      breakAt = windowSlice.lastIndexOf("\n\n");
+    }
+    if (breakAt < minBreakOffset) {
+      breakAt = windowSlice.lastIndexOf("\n");
+    }
+
+    const end = breakAt >= minBreakOffset ? start + breakAt : start + safeTarget;
+    const chunk = trimmed.slice(start, end).trim();
+    if (chunk) chunks.push(chunk);
+
+    if (end >= trimmed.length) break;
+    const nextStart = end - safeOverlap;
+    start = nextStart > start ? nextStart : start + 1;
+  }
+
+  return chunks;
+}
+
+function accumulateTokenUsage(
+  usages: Array<TokenUsageSummary | undefined>
+): TokenUsageSummary | undefined {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let hasAny = false;
+
+  for (const usage of usages) {
+    if (!usage) continue;
+    if (typeof usage.inputTokens === "number") {
+      inputTokens += usage.inputTokens;
+      hasAny = true;
+    }
+    if (typeof usage.outputTokens === "number") {
+      outputTokens += usage.outputTokens;
+      hasAny = true;
+    }
+    if (typeof usage.totalTokens === "number") {
+      totalTokens += usage.totalTokens;
+      hasAny = true;
+    }
+  }
+
+  if (!hasAny) return undefined;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+export interface SkillExtractionRunOptions {
+  checkpoint?: ExtractionJobCheckpoint;
+  onCheckpoint?: (checkpoint: ExtractionJobCheckpoint) => Promise<void> | void;
+}
+
+function formatWaitMessage(
+  waitInfo: RateLimitWaitInfo,
+  chunkLabel: string
+): string {
+  const secs = Math.max(1, Math.ceil(waitInfo.waitMs / 1_000));
+  if (waitInfo.kind === "rate_limit") {
+    return `Rate limit reached — waiting ${secs}s before retry ${waitInfo.attempt}/${waitInfo.maxRetries} (${chunkLabel})...`;
+  }
+  if (waitInfo.kind === "transient") {
+    return `Temporary API issue — waiting ${secs}s before retry ${waitInfo.attempt}/${waitInfo.maxRetries} (${chunkLabel})...`;
+  }
+  return `Pacing API call (${secs}s) for ${chunkLabel}...`;
+}
+
 async function runSkillExtraction(
   content: string,
   source: SkillSource,
   existingSkills: SkillEntry[],
   onProgress: AgentProgressCallback,
-  sourceDescription: string
+  sourceDescription: string,
+  options?: SkillExtractionRunOptions
 ): Promise<ExtractedSkillCandidate[]> {
   const trimmed = content.trim();
   if (!trimmed) {
@@ -199,42 +314,197 @@ async function runSkillExtraction(
   }
 
   const model = getGeminiModel();
+  const modelId = getGeminiModelId();
+  const chunks = splitContentIntoChunks(trimmed);
+  const hardTimeoutMs = getStageTimeoutMs(AGENT_TIMEOUTS.extractionMs);
+  const reasoning = getAgentReasoningLevel();
+  const startedAt = Date.now();
 
-  await onProgress("Connecting to Gemini skill extraction agent...", 30);
+  const savedChunks =
+    options?.checkpoint?.kind === "extraction" &&
+    options.checkpoint.chunksCount === chunks.length
+      ? { ...options.checkpoint.completedChunks }
+      : {};
+  const cachedCount = Object.keys(savedChunks).length;
 
-  const existingNames = existingSkills.map((s) => s.name);
-  const userPrompt = [
-    `Source type: ${sourceDescription}`,
-    existingNames.length > 0
-      ? `Existing user rubric skills (for consistent canonical naming; backend handles additive deduplication): ${existingNames.join(", ")}`
-      : "Existing user rubric skills: (empty)",
-    "",
-    "--- BEGIN SOURCE CONTENT ---",
-    trimmed,
-    "--- END SOURCE CONTENT ---",
-  ].join("\n");
-
-  await onProgress("Extracting & contextualizing skills...", 55);
-
-  const result = await generateText({
-    model,
-    maxRetries: AGENT_MAX_RETRIES,
-    abortSignal: AbortSignal.timeout(AGENT_TIMEOUTS.extractionMs),
-    providerOptions: {
-      google: {
-        structuredOutputs: true,
-      },
-    },
-    output: Output.object({
-      schema: extractionResultSchema,
-    }),
-    system: buildExtractionSystemPrompt(),
-    prompt: userPrompt,
+  logAgentInfo("llm.extract_skills.start", {
+    model: modelId,
+    source,
+    inputChars: trimmed.length,
+    chunksCount: chunks.length,
+    cachedChunks: cachedCount,
+    reasoning,
+    timeoutMs: hardTimeoutMs,
+    existingSkillsCount: existingSkills.length,
   });
 
-  await onProgress("Normalizing taxonomy & validating proficiency levels...", 85);
+  await onProgress(
+    cachedCount > 0
+      ? `Resuming extraction (${cachedCount}/${chunks.length} sections cached)...`
+      : "Connecting to Gemini skill extraction agent...",
+    30
+  );
 
-  return postProcessExtractedSkills(result.output.skills, source);
+  const existingNames = existingSkills.map((s) => s.name);
+  const systemPrompt = buildExtractionSystemPrompt();
+  const rawResults: RawExtractedSkillItem[][] = new Array(chunks.length);
+  const chunkUsages: Array<TokenUsageSummary | undefined> = new Array(
+    chunks.length
+  );
+
+  await onProgress(
+    chunks.length > 1
+      ? `Processing ${chunks.length} resume sections sequentially...`
+      : "Extracting & contextualizing skills...",
+    35
+  );
+
+  try {
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
+      const chunkKey = String(chunkIndex);
+      const cached = savedChunks[chunkKey];
+      const progressPct = Math.min(
+        82,
+        35 + Math.round(((chunkIndex + 1) / chunks.length) * 47)
+      );
+
+      if (Array.isArray(cached)) {
+        logAgentInfo("llm.extract_skills.chunk_cached", {
+          chunk: chunkIndex + 1,
+          chunksCount: chunks.length,
+          skillsCount: cached.length,
+        });
+        rawResults[chunkIndex] = cached;
+        await onProgress(
+          chunks.length > 1
+            ? `Reused cached section ${chunkIndex + 1}/${chunks.length}...`
+            : "Reused cached extraction result...",
+          progressPct
+        );
+        continue;
+      }
+
+      const chunkText = chunks[chunkIndex];
+      const chunkLabel =
+        chunks.length > 1
+          ? `section ${chunkIndex + 1}/${chunks.length}`
+          : "skill extraction";
+      const sectionHeader =
+        chunks.length > 1
+          ? `Section ${chunkIndex + 1} of ${chunks.length} from ${sourceDescription}`
+          : `Source type: ${sourceDescription}`;
+
+      const userPrompt = [
+        sectionHeader,
+        existingNames.length > 0
+          ? `Existing user rubric skills (for consistent canonical naming; backend handles additive deduplication): ${existingNames.join(", ")}`
+          : "Existing user rubric skills: (empty)",
+        "",
+        "--- BEGIN SOURCE CONTENT ---",
+        chunkText,
+        "--- END SOURCE CONTENT ---",
+      ].join("\n");
+
+      const chunkStartedAt = Date.now();
+      logAgentComm("REQUEST", "llm.extract_skills", {
+        model: modelId,
+        source,
+        chunk: chunkIndex + 1,
+        chunksCount: chunks.length,
+        reasoning,
+        temperature: 0.1,
+        timeoutMs: hardTimeoutMs,
+        system: systemPrompt,
+        prompt: userPrompt,
+      });
+
+      const result = await executeWithRateLimit({
+        label: `extract_skills[${chunkIndex + 1}/${chunks.length}]`,
+        hardTimeoutMs,
+        onWait: async (waitInfo) => {
+          await onProgress(
+            formatWaitMessage(waitInfo, chunkLabel),
+            Math.max(35, progressPct - 5)
+          );
+        },
+        run: (remainingMs) =>
+          generateText({
+            model,
+            reasoning,
+            temperature: 0.1,
+            maxRetries: 0,
+            timeout: {
+              totalMs: remainingMs,
+            },
+            providerOptions: {
+              google: {
+                structuredOutputs: true,
+              },
+            },
+            output: Output.object({
+              schema: extractionResultSchema,
+            }),
+            system: systemPrompt,
+            prompt: userPrompt,
+          }),
+      });
+
+      const usage = extractTokenUsage(result.usage);
+      logAgentComm("RESPONSE", "llm.extract_skills", {
+        model: modelId,
+        source,
+        chunk: chunkIndex + 1,
+        chunksCount: chunks.length,
+        durationMs: Date.now() - chunkStartedAt,
+        finishReason: result.finishReason,
+        warnings: result.warnings,
+        usage,
+        output: result.output,
+      });
+
+      rawResults[chunkIndex] = result.output.skills;
+      chunkUsages[chunkIndex] = usage;
+      savedChunks[chunkKey] = result.output.skills;
+
+      await options?.onCheckpoint?.({
+        kind: "extraction",
+        chunksCount: chunks.length,
+        completedChunks: { ...savedChunks },
+      });
+
+      await onProgress(
+        chunks.length > 1
+          ? `Extracted section ${chunkIndex + 1}/${chunks.length}...`
+          : "Extracting & contextualizing skills...",
+        progressPct
+      );
+    }
+  } catch (error) {
+    logAgentError("llm.extract_skills.error", error, {
+      model: modelId,
+      source,
+      chunksCount: chunks.length,
+      durationMs: Date.now() - startedAt,
+    });
+    throw error;
+  }
+
+  await onProgress("Normalizing taxonomy & validating proficiency levels...", 88);
+
+  const allRawItems = rawResults.flat();
+  const candidates = postProcessExtractedSkills(allRawItems, source);
+  logAgentInfo("llm.extract_skills.complete", {
+    model: modelId,
+    source,
+    chunksCount: chunks.length,
+    cachedChunks: cachedCount,
+    durationMs: Date.now() - startedAt,
+    rawCount: allRawItems.length,
+    normalizedCount: candidates.length,
+    usage: accumulateTokenUsage(chunkUsages),
+  });
+
+  return candidates;
 }
 
 /**
@@ -244,14 +514,16 @@ export async function extractSkillsFromTextAgent(
   text: string,
   _taxonomy: TaxonomySkill[],
   onProgress: AgentProgressCallback,
-  existingSkills: SkillEntry[] = []
+  existingSkills: SkillEntry[] = [],
+  options?: SkillExtractionRunOptions
 ): Promise<ExtractedSkillCandidate[]> {
   return runSkillExtraction(
     text,
     "text",
     existingSkills,
     onProgress,
-    "Pasted resume or skill description text"
+    "Pasted resume or skill description text",
+    options
   );
 }
 
@@ -262,7 +534,8 @@ export async function extractSkillsFromResumeAgent(
   file: ResumeFileInput,
   _taxonomy: TaxonomySkill[],
   onProgress: AgentProgressCallback,
-  existingSkills: SkillEntry[] = []
+  existingSkills: SkillEntry[] = [],
+  options?: SkillExtractionRunOptions
 ): Promise<ExtractedSkillCandidate[]> {
   await onProgress(`Sending ${file.name} Markdown to Gemini agent...`, 20);
   return runSkillExtraction(
@@ -270,6 +543,7 @@ export async function extractSkillsFromResumeAgent(
     "resume",
     existingSkills,
     onProgress,
-    `Uploaded resume "${file.name}" converted to Markdown`
+    `Uploaded resume "${file.name}" converted to Markdown`,
+    options
   );
 }

@@ -23,6 +23,8 @@ const AgentJobsContext = React.createContext<AgentJobsContextValue | null>(
   null
 );
 
+const ACTIVE_JOB_POLL_INTERVAL_MS = 3_000;
+
 export function AgentJobsProvider({
   children,
 }: {
@@ -169,7 +171,9 @@ export function AgentJobsProvider({
 
   React.useEffect(() => {
     if (activeJobs.length === 0) return;
-    const timer = window.setInterval(() => {
+
+    const pollOnce = () => {
+      if (document.visibilityState === "hidden") return;
       fetch("/api/jobs", { cache: "no-store" })
         .then((res) => (res.ok ? (res.json() as Promise<{ jobs: AgentJob[] }>) : null))
         .then((data) => {
@@ -180,8 +184,20 @@ export function AgentJobsProvider({
         .catch(() => {
           // Ignore transient polling errors
         });
-    }, 900);
-    return () => window.clearInterval(timer);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        pollOnce();
+      }
+    };
+
+    const timer = window.setInterval(pollOnce, ACTIVE_JOB_POLL_INTERVAL_MS);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
   }, [activeJobs.length, applyJobsUpdate]);
 
   const trackJob = React.useCallback((job: AgentJob) => {

@@ -81,7 +81,7 @@
 - **Choice:** Vercel AI SDK (`generateText` + `Output.object`), `gemini-flash-latest` default (configurable via `GEMINI_MODEL`, no mock fallback), `@firecrawl/anydoc` (`serverExternalPackages`) for local doc-to-Markdown, alias normalization, upgrade-only merges, and typed error formatting.
 - **Why:** Native TypeScript Zod validation, single-library local document conversion, and clean retry/error boundaries without extra sidecars; steered away from `mammoth`/binary uploads toward `@firecrawl/anydoc` and upgrade-only levels (manual-only lowering/removal).
 - **Agent's role:** Proposed Vercel AI SDK + Gemini, implemented `@firecrawl/anydoc` parser, taxonomy aliases, upgrade-only store merge, typed error classifier, and unit tests.
-- **Commits:** TBD
+- **Commits:** `76413f0`
 - **Looking back:** `@firecrawl/anydoc` eliminated temp file storage and made retries stateless.
 
 ### D7. Three-stage learning path agent with live Google Search grounding
@@ -93,7 +93,7 @@
 - **Choice:** Stage 1 gap analysis (`focusAreas` + deterministic `reconcileGaps`), Stage 2 live `google_search` grounding (`GEMINI_ENABLE_WEB_SEARCH`, graceful degradation on unsupported/timeouts while rethrowing auth/quota errors), Stage 3 structured curriculum with `doc`/`tutorial`/`video`/`course` resources.
 - **Why:** Separating web search from `Output.object` avoids Gemini's tool + `response_schema` 400 error across Flash models while grounding resources in real search results and stripping temporary redirect URLs.
 - **Agent's role:** Designed and implemented the 3-stage pipeline, prompt rules, URL sanitization, and unit tests.
-- **Commits:** TBD
+- **Commits:** `76413f0`
 - **Looking back:** Separating search from structured synthesis makes the pipeline resilient across Gemini models.
 
 ### D8. Manual path refresh (preserving completed modules) and in-path skill rubric updates
@@ -105,5 +105,17 @@
 - **Choice:** `POST /api/paths/[id]/refresh` with `mergeRefreshedSteps` preserving completed modules, a rubric-changed banner + `"Refresh Path"` action on `PathDetail`, and `UpdateRubricSkillsDialog` wired to header, gap cards, and modules.
 - **Why:** Prevents surprising silent overwrites of user progress or skill levels while keeping the rubric and active paths synchronized on user demand.
 - **Agent's role:** Added refresh endpoint, async `refresh_path` job runner, `UpdateRubricSkillsDialog`, `PathDetail` banners, and unit tests.
-- **Commits:** TBD
+- **Commits:** `76413f0`
 - **Looking back:** Explicit manual sync keeps user agency intact alongside async background agents.
+
+### D9. Minimal reasoning, global rate-limit pacing, stage checkpointing, 15-min hard timeout, and agent comm logging
+
+- **When:** day 2
+- **Area:** architecture, agent, tooling
+- **Context:** Multi-page resumes and multi-stage learning path calls triggered Gemini 429 rate limits and premature SDK/transport timeouts, and retries re-ran already-succeeded stages while 900ms polling spammed `/api/jobs`.
+- **Options considered:** Rely on Vercel AI SDK built-in fast retries and default thinking vs custom serialized rate-limit pacer with `Retry-After` backoff, minimal reasoning, intermediate checkpoints, and 15-min Undici + SDK timeout.
+- **Choice:** Set `reasoning: "minimal"` across all stages, disabled SDK fast retries (`maxRetries: 0`) in favor of `lib/agents/rate-limit.ts` (4s inter-request pacing, `Retry-After` parsing, global 429 cooldowns), sequential resume chunking, `AgentJob.checkpoint` persistence so retries resume only failed chunks/stages, 15-min hard deadline (AI SDK + `undici` dispatcher + `maxDuration = 900`), secret-redacted server comm logging (`lib/agents/logger.ts`), and 3s visibility-aware job polling.
+- **Why:** Eliminates RPM bursts, slashes thinking latency, prevents losing completed stage work on retry, and gives full server visibility into prompts/responses/errors without leaking keys. Trade-off: slower wall-clock pacing under concurrency in exchange for reliable completion under strict RPM limits.
+- **Agent's role:** Diagnosed default thinking + Undici/SDK timeout and rate-limit causes, implemented pacer, checkpointing, logger, polling reduction, and expanded unit tests (17 passing).
+- **Commits:** TBD
+- **Looking back:** Checkpointing + serialized pacing makes multi-stage LLM workflows resilient even under strict RPM limits.

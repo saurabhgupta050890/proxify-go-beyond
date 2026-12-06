@@ -1,5 +1,7 @@
 import { after, NextResponse } from "next/server";
 
+export const maxDuration = 900;
+
 import {
   ALLOWED_RESUME_EXTENSIONS,
   convertUploadedResumeToMarkdown,

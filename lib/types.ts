@@ -180,6 +180,32 @@ export type AgentJobType =
 
 export type AgentJobStatus = "queued" | "running" | "completed" | "failed";
 
+export interface ExtractionChunkItemCheckpoint {
+  name: string;
+  level: number | null;
+  levelConfidence: "high" | "medium" | "low";
+  relatedTaxonomyParent: string | null;
+  evidence: string;
+}
+
+export interface ExtractionJobCheckpoint {
+  kind: "extraction";
+  chunksCount: number;
+  completedChunks: Record<string, ExtractionChunkItemCheckpoint[]>;
+}
+
+export interface LearningPathJobCheckpoint {
+  kind: "learning_path";
+  gaps?: SkillGapItem[];
+  webResearchDone?: boolean;
+  webResearchSummary?: string;
+  groundedSources?: Array<{ title: string; url?: string }>;
+}
+
+export type AgentJobCheckpoint =
+  | ExtractionJobCheckpoint
+  | LearningPathJobCheckpoint;
+
 export interface AgentJob {
   id: string;
   type: AgentJobType;
@@ -192,6 +218,7 @@ export interface AgentJob {
   extractedSkillIds?: string[];
   error?: string;
   retryPayload?: Record<string, unknown>;
+  checkpoint?: AgentJobCheckpoint;
   createdAt: string;
   updatedAt: string;
 }

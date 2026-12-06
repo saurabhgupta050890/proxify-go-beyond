@@ -1,5 +1,7 @@
 import { after, connection, NextResponse } from "next/server";
 
+export const maxDuration = 900;
+
 import { retryAgentJob } from "@/lib/agents/runner";
 import { dismissJob, getJobById } from "@/lib/store";
 

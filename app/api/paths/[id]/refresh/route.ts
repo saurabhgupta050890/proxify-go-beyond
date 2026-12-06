@@ -1,5 +1,7 @@
 import { after, NextResponse } from "next/server";
 
+export const maxDuration = 900;
+
 import { enqueueRefreshLearningPathJob } from "@/lib/agents/runner";
 import { getLearningPathById, readStore } from "@/lib/store";
 

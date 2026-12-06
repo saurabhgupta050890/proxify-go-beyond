@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   /* config options here */
-  serverExternalPackages: ["@firecrawl/anydoc"],
+  serverExternalPackages: ["@firecrawl/anydoc", "undici"],
   experimental: {
     agentFeedback: true,
   },

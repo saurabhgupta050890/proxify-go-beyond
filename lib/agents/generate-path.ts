@@ -4,13 +4,25 @@ import { APICallError, Output, RetryError, generateText } from "ai";
 import { z } from "zod";
 
 import {
-  AGENT_MAX_RETRIES,
   AGENT_TIMEOUTS,
+  getAgentReasoningLevel,
   getGeminiModelId,
   getGeminiProvider,
+  getStageTimeoutMs,
   isWebSearchEnabled,
 } from "@/lib/agents/config";
 import { AgentConfigurationError } from "@/lib/agents/errors";
+import {
+  extractTokenUsage,
+  logAgentComm,
+  logAgentError,
+  logAgentInfo,
+  logAgentWarn,
+} from "@/lib/agents/logger";
+import {
+  type RateLimitWaitInfo,
+  executeWithRateLimit,
+} from "@/lib/agents/rate-limit";
 import {
   type AgentProgressCallback,
   type ExistingPathProgress,
@@ -449,10 +461,24 @@ function formatExistingProgress(progress?: ExistingPathProgress): string {
   return lines.join("\n");
 }
 
+function formatPathWaitMessage(
+  waitInfo: RateLimitWaitInfo,
+  stageLabel: string
+): string {
+  const secs = Math.max(1, Math.ceil(waitInfo.waitMs / 1_000));
+  if (waitInfo.kind === "rate_limit") {
+    return `Rate limit reached during ${stageLabel} — waiting ${secs}s before retry ${waitInfo.attempt}/${waitInfo.maxRetries}...`;
+  }
+  if (waitInfo.kind === "transient") {
+    return `Temporary API issue during ${stageLabel} — waiting ${secs}s before retry ${waitInfo.attempt}/${waitInfo.maxRetries}...`;
+  }
+  return `Pacing ${stageLabel} request (${secs}s)...`;
+}
+
 /**
  * Three-stage Gemini agent:
- * 1) Profile-aware gap analysis (structured JSON)
- * 2) Live Google Search grounding for real docs, tutorials, videos & courses
+ * 1) Profile-aware gap analysis (structured JSON, checkpointed)
+ * 2) Live Google Search grounding for real docs, tutorials, videos & courses (checkpointed)
  * 3) Modular curriculum design with granular sub-steps & curated resources
  */
 export async function generateLearningPathAgent(
@@ -460,25 +486,32 @@ export async function generateLearningPathAgent(
   onProgress: AgentProgressCallback
 ): Promise<GeneratedLearningPathOutput> {
   const provider = getGeminiProvider();
-  const model = provider(getGeminiModelId());
+  const modelId = getGeminiModelId();
+  const model = provider(modelId);
+  const reasoning = getAgentReasoningLevel();
   const taxonomyList = formatTaxonomyForPrompt();
   const existingProgressText = formatExistingProgress(input.existingProgress);
+  const isRefresh = Boolean(input.existingProgress);
+  const savedCheckpoint =
+    input.checkpoint?.kind === "learning_path" ? input.checkpoint : undefined;
 
-  await onProgress("Analyzing skill gaps against profile & taxonomy...", 15);
+  let gaps: SkillGapItem[];
 
-  const stage1 = await generateText({
-    model,
-    maxRetries: AGENT_MAX_RETRIES,
-    abortSignal: AbortSignal.timeout(AGENT_TIMEOUTS.gapAnalysisMs),
-    providerOptions: {
-      google: {
-        structuredOutputs: true,
-      },
-    },
-    output: Output.object({
-      schema: gapAnalysisSchema,
-    }),
-    system: [
+  if (savedCheckpoint?.gaps && savedCheckpoint.gaps.length > 0) {
+    gaps = savedCheckpoint.gaps;
+    logAgentInfo("llm.gap_analysis.cached", {
+      gapsCount: gaps.length,
+    });
+    await onProgress(
+      "Reusing saved gap analysis from previous attempt...",
+      40
+    );
+  } else {
+    await onProgress("Analyzing skill gaps against profile & taxonomy...", 15);
+
+    const stage1TimeoutMs = getStageTimeoutMs(AGENT_TIMEOUTS.gapAnalysisMs);
+    const stage1StartedAt = Date.now();
+    const stage1System = [
       "You are an expert engineering mentor performing profile-aware skill gap analysis.",
       "Given a learner's goal, their full existing skill rubric (1-5 scale), and the skills.json taxonomy graph:",
       "1. Context & Profile Alignment: Always ground target skills in the learner's existing profile and base stack—especially for 'role' and 'project' goals—unless the goal explicitly requests a different stack.",
@@ -493,8 +526,8 @@ export async function generateLearningPathAgent(
       "5. If existing progress from a path refresh is provided, re-evaluate gaps against the learner's latest rubric so newly added or leveled-up skills are accurately reflected.",
       "",
       `Canonical Skill Taxonomy Graph (skills.json):\n${taxonomyList}`,
-    ].join("\n"),
-    prompt: [
+    ].join("\n");
+    const stage1Prompt = [
       `Goal Type: ${input.goalType}`,
       `Goal Title: ${input.goalTitle}`,
       input.goalDescription
@@ -507,10 +540,97 @@ export async function generateLearningPathAgent(
       "Current Learner Skill Rubric:",
       formatCurrentSkillsSummary(input.currentSkills),
       ...(existingProgressText ? ["", existingProgressText] : []),
-    ].join("\n"),
-  });
+    ].join("\n");
 
-  const gaps = reconcileGaps(stage1.output.targetSkills, input.currentSkills);
+    logAgentInfo("llm.gap_analysis.start", {
+      model: modelId,
+      goalType: input.goalType,
+      currentSkillsCount: input.currentSkills.length,
+      isRefresh,
+      reasoning,
+      timeoutMs: stage1TimeoutMs,
+    });
+    logAgentComm("REQUEST", "llm.gap_analysis", {
+      model: modelId,
+      reasoning,
+      temperature: 0.2,
+      timeoutMs: stage1TimeoutMs,
+      system: stage1System,
+      prompt: stage1Prompt,
+    });
+
+    let stage1;
+    try {
+      stage1 = await executeWithRateLimit({
+        label: "gap_analysis",
+        hardTimeoutMs: stage1TimeoutMs,
+        onWait: async (waitInfo) => {
+          await onProgress(
+            formatPathWaitMessage(waitInfo, "gap analysis"),
+            15
+          );
+        },
+        run: (remainingMs) =>
+          generateText({
+            model,
+            reasoning,
+            temperature: 0.2,
+            maxRetries: 0,
+            timeout: {
+              totalMs: remainingMs,
+            },
+            providerOptions: {
+              google: {
+                structuredOutputs: true,
+              },
+            },
+            output: Output.object({
+              schema: gapAnalysisSchema,
+            }),
+            system: stage1System,
+            prompt: stage1Prompt,
+          }),
+      });
+    } catch (error) {
+      logAgentError("llm.gap_analysis.error", error, {
+        model: modelId,
+        goalType: input.goalType,
+        durationMs: Date.now() - stage1StartedAt,
+      });
+      throw error;
+    }
+
+    const stage1Usage = extractTokenUsage(stage1.usage);
+    logAgentComm("RESPONSE", "llm.gap_analysis", {
+      model: modelId,
+      durationMs: Date.now() - stage1StartedAt,
+      finishReason: stage1.finishReason,
+      warnings: stage1.warnings,
+      usage: stage1Usage,
+      output: stage1.output,
+    });
+
+    gaps = reconcileGaps(stage1.output.targetSkills, input.currentSkills);
+    const missingCount = gaps.filter((g) => g.status === "missing").length;
+    const levelUpCount = gaps.filter((g) => g.status === "needs_level_up").length;
+    const metCount = gaps.filter((g) => g.status === "met").length;
+
+    logAgentInfo("llm.gap_analysis.complete", {
+      model: modelId,
+      durationMs: Date.now() - stage1StartedAt,
+      gapsCount: gaps.length,
+      missingCount,
+      levelUpCount,
+      metCount,
+      usage: stage1Usage,
+    });
+
+    await input.onCheckpoint?.({
+      kind: "learning_path",
+      gaps,
+    });
+  }
+
   const actionableGaps = gaps.filter(
     (g) => g.status === "missing" || g.status === "needs_level_up"
   );
@@ -518,59 +638,141 @@ export async function generateLearningPathAgent(
   let webResearchSummary = "";
   let groundedSources: GroundedSource[] = [];
 
-  if (isWebSearchEnabled() && actionableGaps.length > 0) {
+  if (savedCheckpoint?.webResearchDone) {
+    webResearchSummary = savedCheckpoint.webResearchSummary ?? "";
+    groundedSources = savedCheckpoint.groundedSources ?? [];
+    logAgentInfo("llm.web_search.cached", {
+      sourcesCount: groundedSources.length,
+      summaryChars: webResearchSummary.length,
+    });
+    await onProgress(
+      "Reusing saved web research from previous attempt...",
+      68
+    );
+  } else if (isWebSearchEnabled() && actionableGaps.length > 0) {
     await onProgress(
       "Searching the web for docs, courses & videos...",
       45
     );
 
+    const stage2TimeoutMs = getStageTimeoutMs(AGENT_TIMEOUTS.webResearchMs);
+    const stage2StartedAt = Date.now();
+    const stage2System = [
+      "You are a technical learning researcher with live Google Search.",
+      "Search for current, high-quality, reputable learning resources for each target skill gap and its focus areas:",
+      "- Official documentation (doc)",
+      "- Practical step-by-step tutorials (tutorial)",
+      "- Structured courses from MIT OpenCourseWare, Coursera, edX, Full Stack Open, or official vendor academies (course)",
+      "- Reputable educational YouTube channels/playlists such as MIT OpenCourseWare, CS50, Fireship, Traversy Media, Web Dev Simplified, Corey Schafer, Hussein Nasser, TechWorld with Nana, ByteByteGo, 3Blue1Brown (video)",
+      "Return a concise brief (under 1,200 words) grouped by skill and focus area, including resource titles, types, and exact canonical URLs you observed in search results.",
+    ].join("\n");
+    const stage2Prompt = [
+      `Goal (${input.goalType}): ${input.goalTitle}`,
+      input.goalDescription ? `Context: ${input.goalDescription}` : "",
+      "",
+      "Actionable Skill Gaps to Research:",
+      JSON.stringify(
+        actionableGaps.map((g) => ({
+          skillName: g.skillName,
+          status: g.status,
+          currentLevel: g.currentLevel,
+          requiredLevel: g.requiredLevel,
+          focusAreas: g.focusAreas ?? [],
+        })),
+        null,
+        2
+      ),
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    logAgentInfo("llm.web_search.start", {
+      model: modelId,
+      actionableGapsCount: actionableGaps.length,
+      reasoning,
+      timeoutMs: stage2TimeoutMs,
+    });
+    logAgentComm("REQUEST", "llm.web_search", {
+      model: modelId,
+      reasoning,
+      temperature: 0.2,
+      tools: ["google_search"],
+      timeoutMs: stage2TimeoutMs,
+      system: stage2System,
+      prompt: stage2Prompt,
+    });
+
     try {
-      const research = await generateText({
-        model,
+      const research = await executeWithRateLimit({
+        label: "web_search",
+        hardTimeoutMs: stage2TimeoutMs,
         maxRetries: 1,
-        abortSignal: AbortSignal.timeout(AGENT_TIMEOUTS.webResearchMs),
-        tools: {
-          google_search: provider.tools.googleSearch({}),
+        onWait: async (waitInfo) => {
+          await onProgress(
+            formatPathWaitMessage(waitInfo, "web resource search"),
+            45
+          );
         },
-        system: [
-          "You are a technical learning researcher with live Google Search.",
-          "Search for current, high-quality, reputable learning resources for each target skill gap and its focus areas:",
-          "- Official documentation (doc)",
-          "- Practical step-by-step tutorials (tutorial)",
-          "- Structured courses from MIT OpenCourseWare, Coursera, edX, Full Stack Open, or official vendor academies (course)",
-          "- Reputable educational YouTube channels/playlists such as MIT OpenCourseWare, CS50, Fireship, Traversy Media, Web Dev Simplified, Corey Schafer, Hussein Nasser, TechWorld with Nana, ByteByteGo, 3Blue1Brown (video)",
-          "Return a concise brief (under 1,200 words) grouped by skill and focus area, including resource titles, types, and exact canonical URLs you observed in search results.",
-        ].join("\n"),
-        prompt: [
-          `Goal (${input.goalType}): ${input.goalTitle}`,
-          input.goalDescription ? `Context: ${input.goalDescription}` : "",
-          "",
-          "Actionable Skill Gaps to Research:",
-          JSON.stringify(
-            actionableGaps.map((g) => ({
-              skillName: g.skillName,
-              status: g.status,
-              currentLevel: g.currentLevel,
-              requiredLevel: g.requiredLevel,
-              focusAreas: g.focusAreas ?? [],
-            })),
-            null,
-            2
-          ),
-        ]
-          .filter(Boolean)
-          .join("\n"),
+        run: (remainingMs) =>
+          generateText({
+            model,
+            reasoning,
+            temperature: 0.2,
+            maxRetries: 0,
+            timeout: {
+              totalMs: remainingMs,
+            },
+            tools: {
+              google_search: provider.tools.googleSearch({}),
+            },
+            system: stage2System,
+            prompt: stage2Prompt,
+          }),
       });
 
       webResearchSummary = research.text.trim();
       groundedSources = extractGroundedSources(research.sources);
+      const stage2Usage = extractTokenUsage(research.usage);
+      logAgentComm("RESPONSE", "llm.web_search", {
+        model: modelId,
+        durationMs: Date.now() - stage2StartedAt,
+        finishReason: research.finishReason,
+        warnings: research.warnings,
+        usage: stage2Usage,
+        text: webResearchSummary,
+        sources: groundedSources,
+      });
+      logAgentInfo("llm.web_search.complete", {
+        model: modelId,
+        durationMs: Date.now() - stage2StartedAt,
+        sourcesCount: groundedSources.length,
+        summaryChars: webResearchSummary.length,
+        usage: stage2Usage,
+      });
     } catch (error) {
       if (!shouldDegradeWebSearchError(error)) {
+        logAgentError("llm.web_search.error", error, {
+          model: modelId,
+          durationMs: Date.now() - stage2StartedAt,
+        });
         throw error;
       }
+      logAgentWarn("llm.web_search.degraded", {
+        model: modelId,
+        durationMs: Date.now() - stage2StartedAt,
+        reason: error instanceof Error ? error.message : String(error),
+      });
       webResearchSummary = "";
       groundedSources = [];
     }
+
+    await input.onCheckpoint?.({
+      kind: "learning_path",
+      gaps,
+      webResearchDone: true,
+      webResearchSummary,
+      groundedSources,
+    });
   }
 
   await onProgress("Designing modular steps & curated resources...", 70);
@@ -582,62 +784,129 @@ export async function generateLearningPathAgent(
           .join("\n")
       : "";
 
-  const stage3 = await generateText({
-    model,
-    maxRetries: AGENT_MAX_RETRIES,
-    abortSignal: AbortSignal.timeout(AGENT_TIMEOUTS.pathPlanMs),
-    providerOptions: {
-      google: {
-        structuredOutputs: true,
+  const stage3TimeoutMs = getStageTimeoutMs(AGENT_TIMEOUTS.pathPlanMs);
+  const stage3StartedAt = Date.now();
+  const stage3System = [
+    "You are an expert technical curriculum architect.",
+    "Design a modular, granular learning path tailored to the learner's existing profile and verified gaps.",
+    "GUIDELINES:",
+    "1. Modularity & Granularity: Divide the path into cohesive modules (typically 3-7 modules; or 1-5 remaining modules during a path refresh). Each module must contain 3-5 granular, concrete sub-steps ('things to learn and build') with realistic estimatedHours.",
+    "2. Extra Granularity for Filling Gaps in Existing Skills (needs_level_up):",
+    "   - When a module targets a skill where currentLevel > 0, DO NOT repeat introductory basics the learner already knows.",
+    "   - Generate highly granular, targeted sub-steps (4-5 sub-steps) focused specifically on the gap's focusAreas and bridging from currentLevel to requiredLevel (e.g., specific advanced modules, internals, performance, error-handling, or architectural patterns for an already-known language or framework).",
+    "3. Bridge from Known Skills: Reference the learner's existing/met skills so new technologies are taught by contrast and integration with what they already know.",
+    "4. High-Quality External Resources (docs, tutorials, videos, courses, repos, exercises):",
+    "   - Attach 1-3 concrete external resources to modules and granular sub-steps using types: 'doc', 'tutorial', 'video', 'course', 'article', 'repo', 'exercise'.",
+    "   - When Live Web Search Findings are provided below, prioritize those verified URLs and high-quality channels/courses.",
+    "   - Actively include reputable educational sources: official docs (MDN, react.dev, nodejs.org, postgresql.org, kubernetes.io), structured courses (MIT OpenCourseWare, Coursera, edX, Full Stack Open), and high-quality YouTube channels (MIT OpenCourseWare, CS50, Fireship, Traversy Media, Web Dev Simplified, Corey Schafer, Hussein Nasser, TechWorld with Nana, ByteByteGo, 3Blue1Brown).",
+    "   - URL RELIABILITY RULE: NEVER output vertexaisearch.cloud.google.com redirect URLs, and NEVER fabricate unverified deep paths or /watch?v=... IDs. Use verified direct URLs from Live Web Search Findings, verified top-level official/channel URLs, or clean search URLs on YouTube/Coursera. Set url to null for hands-on exercises.",
+    "5. Refresh Continuity: If Already Completed Modules are listed, DO NOT regenerate or duplicate those completed modules—generate only the remaining modules needed for still-open gaps (plus a capstone if not yet completed).",
+    "6. If a User Target Timeline is provided, align scope and estimatedTimeline accordingly.",
+  ].join("\n");
+  const stage3Prompt = [
+    `Goal Type: ${input.goalType}`,
+    `Goal Title: ${input.goalTitle}`,
+    input.goalDescription
+      ? `Goal Context: ${input.goalDescription}`
+      : "Goal Context: (not provided)",
+    input.targetTimeline
+      ? `User Target Timeline: ${input.targetTimeline}`
+      : "User Target Timeline: (auto-estimate)",
+    "",
+    "Current Learner Skill Rubric:",
+    formatCurrentSkillsSummary(input.currentSkills),
+    "",
+    "Verified Gap Analysis (including focusAreas for existing skills):",
+    JSON.stringify(gaps, null, 2),
+    ...(webResearchSummary
+      ? [
+          "",
+          "Live Web Search Findings (prefer these verified resources & canonical URLs):",
+          webResearchSummary,
+        ]
+      : []),
+    ...(sourcesListText
+      ? ["", "Grounded Web Sources:", sourcesListText]
+      : []),
+    ...(existingProgressText ? ["", existingProgressText] : []),
+  ].join("\n");
+
+  logAgentInfo("llm.curriculum_plan.start", {
+    model: modelId,
+    webGrounded: webResearchSummary.length > 0,
+    groundedSourcesCount: groundedSources.length,
+    reasoning,
+    timeoutMs: stage3TimeoutMs,
+  });
+  logAgentComm("REQUEST", "llm.curriculum_plan", {
+    model: modelId,
+    reasoning,
+    temperature: 0.2,
+    timeoutMs: stage3TimeoutMs,
+    system: stage3System,
+    prompt: stage3Prompt,
+  });
+
+  let stage3;
+  try {
+    stage3 = await executeWithRateLimit({
+      label: "curriculum_plan",
+      hardTimeoutMs: stage3TimeoutMs,
+      onWait: async (waitInfo) => {
+        await onProgress(
+          formatPathWaitMessage(waitInfo, "curriculum design"),
+          70
+        );
       },
-    },
-    output: Output.object({
-      schema: learningPathPlanSchema,
-    }),
-    system: [
-      "You are an expert technical curriculum architect.",
-      "Design a modular, granular learning path tailored to the learner's existing profile and verified gaps.",
-      "GUIDELINES:",
-      "1. Modularity & Granularity: Divide the path into cohesive modules (typically 3-7 modules; or 1-5 remaining modules during a path refresh). Each module must contain 3-5 granular, concrete sub-steps ('things to learn and build') with realistic estimatedHours.",
-      "2. Extra Granularity for Filling Gaps in Existing Skills (needs_level_up):",
-      "   - When a module targets a skill where currentLevel > 0, DO NOT repeat introductory basics the learner already knows.",
-      "   - Generate highly granular, targeted sub-steps (4-5 sub-steps) focused specifically on the gap's focusAreas and bridging from currentLevel to requiredLevel (e.g., specific advanced modules, internals, performance, error-handling, or architectural patterns for an already-known language or framework).",
-      "3. Bridge from Known Skills: Reference the learner's existing/met skills so new technologies are taught by contrast and integration with what they already know.",
-      "4. High-Quality External Resources (docs, tutorials, videos, courses, repos, exercises):",
-      "   - Attach 1-3 concrete external resources to modules and granular sub-steps using types: 'doc', 'tutorial', 'video', 'course', 'article', 'repo', 'exercise'.",
-      "   - When Live Web Search Findings are provided below, prioritize those verified URLs and high-quality channels/courses.",
-      "   - Actively include reputable educational sources: official docs (MDN, react.dev, nodejs.org, postgresql.org, kubernetes.io), structured courses (MIT OpenCourseWare, Coursera, edX, Full Stack Open), and high-quality YouTube channels (MIT OpenCourseWare, CS50, Fireship, Traversy Media, Web Dev Simplified, Corey Schafer, Hussein Nasser, TechWorld with Nana, ByteByteGo, 3Blue1Brown).",
-      "   - URL RELIABILITY RULE: NEVER output vertexaisearch.cloud.google.com redirect URLs, and NEVER fabricate unverified deep paths or /watch?v=... IDs. Use verified direct URLs from Live Web Search Findings, verified top-level official/channel URLs, or clean search URLs on YouTube/Coursera. Set url to null for hands-on exercises.",
-      "5. Refresh Continuity: If Already Completed Modules are listed, DO NOT regenerate or duplicate those completed modules—generate only the remaining modules needed for still-open gaps (plus a capstone if not yet completed).",
-      "6. If a User Target Timeline is provided, align scope and estimatedTimeline accordingly.",
-    ].join("\n"),
-    prompt: [
-      `Goal Type: ${input.goalType}`,
-      `Goal Title: ${input.goalTitle}`,
-      input.goalDescription
-        ? `Goal Context: ${input.goalDescription}`
-        : "Goal Context: (not provided)",
-      input.targetTimeline
-        ? `User Target Timeline: ${input.targetTimeline}`
-        : "User Target Timeline: (auto-estimate)",
-      "",
-      "Current Learner Skill Rubric:",
-      formatCurrentSkillsSummary(input.currentSkills),
-      "",
-      "Verified Gap Analysis (including focusAreas for existing skills):",
-      JSON.stringify(gaps, null, 2),
-      ...(webResearchSummary
-        ? [
-            "",
-            "Live Web Search Findings (prefer these verified resources & canonical URLs):",
-            webResearchSummary,
-          ]
-        : []),
-      ...(sourcesListText
-        ? ["", "Grounded Web Sources:", sourcesListText]
-        : []),
-      ...(existingProgressText ? ["", existingProgressText] : []),
-    ].join("\n"),
+      run: (remainingMs) =>
+        generateText({
+          model,
+          reasoning,
+          temperature: 0.2,
+          maxRetries: 0,
+          timeout: {
+            totalMs: remainingMs,
+          },
+          providerOptions: {
+            google: {
+              structuredOutputs: true,
+            },
+          },
+          output: Output.object({
+            schema: learningPathPlanSchema,
+          }),
+          system: stage3System,
+          prompt: stage3Prompt,
+        }),
+    });
+  } catch (error) {
+    logAgentError("llm.curriculum_plan.error", error, {
+      model: modelId,
+      durationMs: Date.now() - stage3StartedAt,
+    });
+    throw error;
+  }
+
+  const stage3Usage = extractTokenUsage(stage3.usage);
+  logAgentComm("RESPONSE", "llm.curriculum_plan", {
+    model: modelId,
+    durationMs: Date.now() - stage3StartedAt,
+    finishReason: stage3.finishReason,
+    warnings: stage3.warnings,
+    usage: stage3Usage,
+    output: stage3.output,
+  });
+
+  const subStepsCount = stage3.output.steps.reduce(
+    (sum, s) => sum + s.subSteps.length,
+    0
+  );
+  logAgentInfo("llm.curriculum_plan.complete", {
+    model: modelId,
+    durationMs: Date.now() - stage3StartedAt,
+    stepsCount: stage3.output.steps.length,
+    subStepsCount,
+    usage: stage3Usage,
   });
 
   await onProgress("Finalizing curriculum & resources...", 92);

@@ -19,8 +19,10 @@ export class DocumentParseError extends Error {
   }
 }
 
-function redactSecrets(text: string): string {
-  return text.replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]");
+export function redactSecrets(text: string): string {
+  return text
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_KEY]")
+    .replace(/([?&]key=)[^&\s"']+/gi, "$1[REDACTED_KEY]");
 }
 
 /**

@@ -1,6 +1,7 @@
 import { type TaxonomySkill } from "@/lib/taxonomy";
 import {
   type GoalType,
+  type LearningPathJobCheckpoint,
   type LearningStep,
   type SkillEntry,
   type SkillGapItem,
@@ -46,6 +47,8 @@ export interface GenerateLearningPathInput {
   currentSkills: SkillEntry[];
   taxonomy: TaxonomySkill[];
   existingProgress?: ExistingPathProgress;
+  checkpoint?: LearningPathJobCheckpoint;
+  onCheckpoint?: (checkpoint: LearningPathJobCheckpoint) => Promise<void> | void;
 }
 
 export interface GeneratedLearningPathOutput {

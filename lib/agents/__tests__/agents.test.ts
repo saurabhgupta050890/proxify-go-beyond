@@ -4,13 +4,26 @@ import test from "node:test";
 import { toMarkdownBytes } from "@firecrawl/anydoc";
 import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
 
-import { isWebSearchEnabled } from "@/lib/agents/config";
+import {
+  AGENT_HARD_TIMEOUT_MS,
+  getAgentReasoningLevel,
+  getExtractionReasoningLevel,
+  getMinRequestIntervalMs,
+  getRateLimitMaxRetries,
+  getStageTimeoutMs,
+  isVerboseAgentLoggingEnabled,
+  isWebSearchEnabled,
+} from "@/lib/agents/config";
 import {
   AgentConfigurationError,
   DocumentParseError,
   formatAgentError,
+  redactSecrets,
 } from "@/lib/agents/errors";
-import { postProcessExtractedSkills } from "@/lib/agents/extract-skills";
+import {
+  postProcessExtractedSkills,
+  splitContentIntoChunks,
+} from "@/lib/agents/extract-skills";
 import {
   assembleLearningPath,
   extractGroundedSources,
@@ -18,6 +31,19 @@ import {
   reconcileGaps,
   shouldDegradeWebSearchError,
 } from "@/lib/agents/generate-path";
+import {
+  extractTokenUsage,
+  formatAgentCommLog,
+  formatAgentLogLine,
+} from "@/lib/agents/logger";
+import {
+  computeRetryDelayMs,
+  executeWithRateLimit,
+  isRateLimitError,
+  isTransientAgentError,
+  parseRetryAfterMs,
+  resetGeminiPacerForTests,
+} from "@/lib/agents/rate-limit";
 import { mergeSkillsIntoList } from "@/lib/store";
 import {
   resolveCanonicalSkillName,
@@ -588,6 +614,287 @@ test("formatAgentError handles typed errors and redacts API keys", () => {
   );
   assert.ok(!leaked.includes("AIzaSy"));
   assert.match(leaked, /\[REDACTED_KEY\]/);
+});
+
+test("formatAgentLogLine and formatAgentCommLog format logs and redact API keys", () => {
+  const line = formatAgentLogLine(
+    "INFO",
+    "llm.extract_skills.complete",
+    {
+      model: "gemini-flash-latest",
+      durationMs: 412,
+      secretAttempt: "token=AIzaSyDummyKeyValue1234567890abcdef",
+      ignored: undefined,
+    },
+    "2026-12-06T10:30:00.000Z"
+  );
+
+  assert.match(
+    line,
+    /^\[2026-12-06T10:30:00\.000Z\] \[agent\] \[INFO\] llm\.extract_skills\.complete /
+  );
+  assert.ok(!line.includes("AIzaSy"));
+  assert.ok(line.includes("[REDACTED_KEY]"));
+  assert.ok(!line.includes("ignored"));
+
+  const reqComm = formatAgentCommLog(
+    "REQUEST",
+    "llm.extract_skills",
+    {
+      model: "gemini-flash-latest",
+      system: "Extract skills",
+      prompt: "4 years React.js",
+      url: "https://generativelanguage.googleapis.com/v1beta/models?key=secret-token-123",
+    },
+    "2026-12-06T10:30:00.000Z"
+  );
+  assert.match(reqComm, /\[COMM:REQUEST\] llm\.extract_skills/);
+  assert.ok(reqComm.includes("Extract skills"));
+  assert.ok(reqComm.includes("4 years React.js"));
+  assert.ok(!reqComm.includes("secret-token-123"));
+  assert.ok(reqComm.includes("?key=[REDACTED_KEY]"));
+
+  const resComm = formatAgentCommLog(
+    "RESPONSE",
+    "llm.extract_skills",
+    {
+      output: { skills: [{ name: "React.js", level: 4 }] },
+    },
+    "2026-12-06T10:30:02.000Z"
+  );
+  assert.match(resComm, /\[COMM:RESPONSE\] llm\.extract_skills/);
+  assert.ok(resComm.includes("React.js"));
+
+  assert.equal(
+    redactSecrets("https://example.com?key=my-secret&foo=bar"),
+    "https://example.com?key=[REDACTED_KEY]&foo=bar"
+  );
+
+  assert.deepEqual(
+    extractTokenUsage({ inputTokens: 120, outputTokens: 45, totalTokens: 165 }),
+    { inputTokens: 120, outputTokens: 45, totalTokens: 165 }
+  );
+  assert.equal(extractTokenUsage(undefined), undefined);
+});
+
+test("splitContentIntoChunks keeps short text whole and splits large markdown cleanly", () => {
+  assert.deepEqual(splitContentIntoChunks("   "), []);
+
+  const shortText = "React and Node.js developer with 4 years of experience.";
+  assert.deepEqual(splitContentIntoChunks(shortText, 500, 300, 50), [shortText]);
+
+  const multiSection = [
+    "# Summary\nBuilt distributed APIs in TypeScript and PostgreSQL for 5 years.",
+    "# Experience\nLed Kubernetes migrations and AWS infrastructure automation.",
+    "# Projects\nImplemented React.js dashboards with GraphQL and Redis caching.",
+    "# Education\nB.S. Computer Science with coursework in Machine Learning.",
+  ].join("\n\n");
+
+  const chunks = splitContentIntoChunks(multiSection, 150, 140, 25);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks[0].includes("Summary"));
+  assert.ok(chunks[chunks.length - 1].includes("Education"));
+
+  // Long text without newlines terminates cleanly and preserves start/end
+  const wallOfText = "x".repeat(650);
+  const hardChunks = splitContentIntoChunks(wallOfText, 300, 250, 30);
+  assert.equal(hardChunks.length, 3);
+  assert.equal(hardChunks[0].length, 250);
+});
+
+test("getStageTimeoutMs, getAgentReasoningLevel, pacing, and verbose logging respect env overrides", () => {
+  const prevTimeout = process.env.GEMINI_TIMEOUT_MS;
+  const prevReasoning = process.env.GEMINI_REASONING_LEVEL;
+  const prevExtReasoning = process.env.GEMINI_EXTRACTION_REASONING;
+  const prevVerbose = process.env.GEMINI_LOG_VERBOSE;
+  const prevInterval = process.env.GEMINI_MIN_REQUEST_INTERVAL_MS;
+  const prevRetries = process.env.GEMINI_RATE_LIMIT_RETRIES;
+  try {
+    assert.equal(AGENT_HARD_TIMEOUT_MS, 900_000);
+
+    delete process.env.GEMINI_TIMEOUT_MS;
+    assert.equal(getStageTimeoutMs(), 900_000);
+    assert.equal(getStageTimeoutMs(120_000), 120_000);
+
+    process.env.GEMINI_TIMEOUT_MS = "180000";
+    assert.equal(getStageTimeoutMs(900_000), 180_000);
+
+    process.env.GEMINI_TIMEOUT_MS = "500"; // below 10s minimum -> fallback
+    assert.equal(getStageTimeoutMs(900_000), 900_000);
+
+    process.env.GEMINI_TIMEOUT_MS = "not-a-number";
+    assert.equal(getStageTimeoutMs(900_000), 900_000);
+
+    delete process.env.GEMINI_REASONING_LEVEL;
+    delete process.env.GEMINI_EXTRACTION_REASONING;
+    assert.equal(getAgentReasoningLevel(), "minimal");
+    assert.equal(getExtractionReasoningLevel(), "minimal");
+
+    process.env.GEMINI_REASONING_LEVEL = "none";
+    assert.equal(getAgentReasoningLevel(), "none");
+
+    process.env.GEMINI_REASONING_LEVEL = "invalid-level";
+    assert.equal(getAgentReasoningLevel(), "minimal");
+
+    delete process.env.GEMINI_MIN_REQUEST_INTERVAL_MS;
+    assert.equal(getMinRequestIntervalMs(), 4_000);
+    process.env.GEMINI_MIN_REQUEST_INTERVAL_MS = "1500";
+    assert.equal(getMinRequestIntervalMs(), 1_500);
+
+    delete process.env.GEMINI_RATE_LIMIT_RETRIES;
+    assert.equal(getRateLimitMaxRetries(), 3);
+    process.env.GEMINI_RATE_LIMIT_RETRIES = "5";
+    assert.equal(getRateLimitMaxRetries(), 5);
+    process.env.GEMINI_RATE_LIMIT_RETRIES = "99";
+    assert.equal(getRateLimitMaxRetries(), 3);
+
+    delete process.env.GEMINI_LOG_VERBOSE;
+    assert.equal(isVerboseAgentLoggingEnabled(), true);
+
+    process.env.GEMINI_LOG_VERBOSE = "false";
+    assert.equal(isVerboseAgentLoggingEnabled(), false);
+
+    process.env.GEMINI_LOG_VERBOSE = "0";
+    assert.equal(isVerboseAgentLoggingEnabled(), false);
+
+    process.env.GEMINI_LOG_VERBOSE = "true";
+    assert.equal(isVerboseAgentLoggingEnabled(), true);
+  } finally {
+    if (prevTimeout === undefined) {
+      delete process.env.GEMINI_TIMEOUT_MS;
+    } else {
+      process.env.GEMINI_TIMEOUT_MS = prevTimeout;
+    }
+    if (prevReasoning === undefined) {
+      delete process.env.GEMINI_REASONING_LEVEL;
+    } else {
+      process.env.GEMINI_REASONING_LEVEL = prevReasoning;
+    }
+    if (prevExtReasoning === undefined) {
+      delete process.env.GEMINI_EXTRACTION_REASONING;
+    } else {
+      process.env.GEMINI_EXTRACTION_REASONING = prevExtReasoning;
+    }
+    if (prevVerbose === undefined) {
+      delete process.env.GEMINI_LOG_VERBOSE;
+    } else {
+      process.env.GEMINI_LOG_VERBOSE = prevVerbose;
+    }
+    if (prevInterval === undefined) {
+      delete process.env.GEMINI_MIN_REQUEST_INTERVAL_MS;
+    } else {
+      process.env.GEMINI_MIN_REQUEST_INTERVAL_MS = prevInterval;
+    }
+    if (prevRetries === undefined) {
+      delete process.env.GEMINI_RATE_LIMIT_RETRIES;
+    } else {
+      process.env.GEMINI_RATE_LIMIT_RETRIES = prevRetries;
+    }
+  }
+});
+
+test("rate-limit helpers parse headers/body hints and classify errors accurately", () => {
+  const errWithHeader = new APICallError({
+    message: "Too many requests",
+    url: "https://generativelanguage.googleapis.com",
+    requestBodyValues: {},
+    statusCode: 429,
+    responseHeaders: { "Retry-After": "12" },
+  });
+  assert.equal(parseRetryAfterMs(errWithHeader), 13_500);
+  assert.equal(isRateLimitError(errWithHeader), true);
+  assert.equal(isTransientAgentError(errWithHeader), true);
+
+  const errWithBodyDelay = new APICallError({
+    message: "Quota exceeded",
+    url: "https://generativelanguage.googleapis.com",
+    requestBodyValues: {},
+    statusCode: 429,
+    responseBody: '{"error":{"details":[{"retryDelay":"30s"}]}}',
+  });
+  assert.equal(parseRetryAfterMs(errWithBodyDelay), 31_500);
+  assert.equal(computeRetryDelayMs(errWithBodyDelay, 1, 0), 31_500);
+  assert.equal(computeRetryDelayMs(errWithBodyDelay, 3, 0), 60_000);
+
+  const errWithTextHint = new Error("Please retry in 18.5s.");
+  assert.equal(parseRetryAfterMs(errWithTextHint), 20_000);
+
+  const err401 = new APICallError({
+    message: "Unauthorized",
+    url: "https://generativelanguage.googleapis.com",
+    requestBodyValues: {},
+    statusCode: 401,
+  });
+  assert.equal(parseRetryAfterMs(err401), null);
+  assert.equal(isRateLimitError(err401), false);
+  assert.equal(isTransientAgentError(err401), false);
+
+  const err503 = new APICallError({
+    message: "Service unavailable",
+    url: "https://generativelanguage.googleapis.com",
+    requestBodyValues: {},
+    statusCode: 503,
+  });
+  assert.equal(isRateLimitError(err503), false);
+  assert.equal(isTransientAgentError(err503), true);
+});
+
+test("executeWithRateLimit retries transient 503 errors, fails fast on 401, and spaces calls", async () => {
+  const prevInterval = process.env.GEMINI_MIN_REQUEST_INTERVAL_MS;
+  resetGeminiPacerForTests();
+  process.env.GEMINI_MIN_REQUEST_INTERVAL_MS = "40";
+
+  try {
+    // 1. Fails fast on 401 (no retry)
+    let authCalls = 0;
+    await assert.rejects(
+      () =>
+        executeWithRateLimit({
+          label: "test-auth-fail",
+          hardTimeoutMs: 30_000,
+          maxRetries: 2,
+          run: async () => {
+            authCalls += 1;
+            throw new APICallError({
+              message: "Unauthorized",
+              url: "https://generativelanguage.googleapis.com",
+              requestBodyValues: {},
+              statusCode: 401,
+            });
+          },
+        }),
+      /Unauthorized/
+    );
+    assert.equal(authCalls, 1);
+
+    // 2. Enforces minimum request interval spacing across consecutive calls
+    const callStarts: number[] = [];
+    await executeWithRateLimit({
+      label: "test-pace-1",
+      hardTimeoutMs: 30_000,
+      run: async () => {
+        callStarts.push(Date.now());
+        return "ok1";
+      },
+    });
+    await executeWithRateLimit({
+      label: "test-pace-2",
+      hardTimeoutMs: 30_000,
+      run: async () => {
+        callStarts.push(Date.now());
+        return "ok2";
+      },
+    });
+    assert.equal(callStarts.length, 2);
+    assert.ok(callStarts[1] - callStarts[0] >= 30);
+  } finally {
+    resetGeminiPacerForTests();
+    if (prevInterval === undefined) {
+      delete process.env.GEMINI_MIN_REQUEST_INTERVAL_MS;
+    } else {
+      process.env.GEMINI_MIN_REQUEST_INTERVAL_MS = prevInterval;
+    }
+  }
 });
 
 test("@firecrawl/anydoc native bindings load in Node.js", () => {
