@@ -1,0 +1,595 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { toMarkdownBytes } from "@firecrawl/anydoc";
+import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
+
+import { isWebSearchEnabled } from "@/lib/agents/config";
+import {
+  AgentConfigurationError,
+  DocumentParseError,
+  formatAgentError,
+} from "@/lib/agents/errors";
+import { postProcessExtractedSkills } from "@/lib/agents/extract-skills";
+import {
+  assembleLearningPath,
+  extractGroundedSources,
+  mergeRefreshedSteps,
+  reconcileGaps,
+  shouldDegradeWebSearchError,
+} from "@/lib/agents/generate-path";
+import { mergeSkillsIntoList } from "@/lib/store";
+import {
+  resolveCanonicalSkillName,
+  resolveEnrichedParentName,
+} from "@/lib/taxonomy";
+import { type SkillEntry } from "@/lib/types";
+
+function makeSkillEntry(
+  overrides: Partial<SkillEntry> & Pick<SkillEntry, "id" | "name" | "level">
+): SkillEntry {
+  const now = "2026-12-06T00:00:00.000Z";
+  return {
+    taxonomyId: null,
+    parentName: null,
+    source: "manual",
+    notes: "",
+    addedAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+test("resolveCanonicalSkillName maps aliases and versions to skills.json", () => {
+  assert.equal(resolveCanonicalSkillName("React").canonicalName, "React.js");
+  assert.equal(resolveCanonicalSkillName("ReactJS").canonicalName, "React.js");
+  assert.equal(resolveCanonicalSkillName("React 18").canonicalName, "React.js");
+  assert.equal(
+    resolveCanonicalSkillName("Postgres").canonicalName,
+    "PostgreSQL"
+  );
+  assert.equal(
+    resolveCanonicalSkillName("PostgreSQL 15").canonicalName,
+    "PostgreSQL"
+  );
+  assert.equal(resolveCanonicalSkillName("K8s").canonicalName, "Kubernetes");
+  assert.equal(resolveCanonicalSkillName("Go").canonicalName, "Golang");
+  assert.equal(resolveCanonicalSkillName("MS 365").canonicalName, "MS 365");
+
+  const rust = resolveCanonicalSkillName("Rust");
+  assert.equal(rust.canonicalName, "Rust");
+  assert.equal(rust.taxonomyMatch, null);
+});
+
+test("resolveEnrichedParentName validates against skills.json", () => {
+  assert.equal(resolveEnrichedParentName("Python"), "Python");
+  assert.equal(resolveEnrichedParentName("React"), "React.js");
+  assert.equal(resolveEnrichedParentName("UnknownDomain"), null);
+  assert.equal(resolveEnrichedParentName(null), null);
+});
+
+test("postProcessExtractedSkills enforces fallback, enrichment, dedup, and grounding", () => {
+  const processed = postProcessExtractedSkills(
+    [
+      {
+        name: "React",
+        level: 4,
+        levelConfidence: "high",
+        relatedTaxonomyParent: null,
+        evidence: "4 years building React dashboards",
+      },
+      {
+        name: "React.js",
+        level: 2,
+        levelConfidence: "medium",
+        relatedTaxonomyParent: null,
+        evidence: "React mentioned in summary",
+      },
+      {
+        name: "Docker",
+        level: 5,
+        levelConfidence: "low",
+        relatedTaxonomyParent: null,
+        evidence: "Listed under tools",
+      },
+      {
+        name: "PyTorch",
+        level: 2,
+        levelConfidence: "medium",
+        relatedTaxonomyParent: "Python",
+        evidence: "Built 1 academic ML prototype with PyTorch",
+      },
+      {
+        name: "Rust",
+        level: null,
+        levelConfidence: "medium",
+        relatedTaxonomyParent: "NonExistentSkill",
+        evidence: "Listed in skills section",
+      },
+      {
+        name: "GraphQL",
+        level: 4,
+        levelConfidence: "high",
+        relatedTaxonomyParent: null,
+        evidence: "   ",
+      },
+    ],
+    "resume"
+  );
+
+  assert.equal(processed.length, 4);
+
+  const react = processed.find((s) => s.name === "React.js");
+  assert.ok(react);
+  assert.equal(react.level, 4);
+  assert.equal(react.parentName, "JavaScript");
+  assert.equal(react.isFallbackLevel, false);
+
+  const docker = processed.find((s) => s.name === "Docker");
+  assert.ok(docker);
+  assert.equal(docker.level, 3); // low confidence falls back to default 3
+  assert.equal(docker.isFallbackLevel, true);
+
+  const pytorch = processed.find((s) => s.name === "PyTorch");
+  assert.ok(pytorch);
+  assert.equal(pytorch.level, 2);
+  assert.equal(pytorch.parentName, "Python");
+  assert.equal(pytorch.isFallbackLevel, false);
+
+  const rust = processed.find((s) => s.name === "Rust");
+  assert.ok(rust);
+  assert.equal(rust.level, 3); // null level falls back to default 3
+  assert.equal(rust.parentName, null);
+  assert.equal(rust.isFallbackLevel, true);
+
+  assert.deepEqual(postProcessExtractedSkills([], "text"), []);
+});
+
+test("mergeSkillsIntoList is upgrade-only for extractions and allows manual lowering", () => {
+  const existing: SkillEntry[] = [
+    makeSkillEntry({
+      id: "1",
+      name: "React",
+      level: 5,
+      notes: "Custom user note",
+      source: "manual",
+    }),
+    makeSkillEntry({ id: "2", name: "TypeScript", level: 4, taxonomyId: 26 }),
+    makeSkillEntry({ id: "3", name: "Node.js", level: 4, taxonomyId: 33 }),
+    makeSkillEntry({ id: "4", name: "PostgreSQL", level: 3, taxonomyId: 14 }),
+    makeSkillEntry({ id: "5", name: "Docker", level: 2, taxonomyId: 13 }),
+  ];
+
+  // 1. Lowering is ignored, equal is ignored, higher confident extraction upgrades, new adds
+  const merged = mergeSkillsIntoList(existing, [
+    {
+      name: "React.js",
+      level: 2,
+      source: "resume",
+      notes: "New resume note",
+      isFallbackLevel: false,
+    },
+    { name: "TypeScript", level: 1, source: "resume", isFallbackLevel: false },
+    { name: "Node", level: 2, source: "resume", isFallbackLevel: false },
+    { name: "Postgres", level: 3, source: "resume", isFallbackLevel: false },
+    {
+      name: "Docker",
+      level: 5,
+      source: "resume",
+      notes: "5 years Docker in prod",
+      isFallbackLevel: false,
+    },
+    { name: "Kubernetes", level: 2, source: "resume", notes: "6 months K8s" },
+    {
+      name: "PyTorch",
+      level: 3,
+      source: "resume",
+      parentName: "Python",
+      notes: "ML projects",
+    },
+  ]);
+
+  assert.equal(merged.added.length, 2);
+  assert.equal(merged.updated.length, 1);
+  assert.equal(merged.skipped.length, 4);
+  assert.equal(merged.skills.length, 7);
+
+  // Existing React entry is NOT lowered and retains original note & source
+  const keptReact = merged.skills.find((s) => s.id === "1");
+  assert.ok(keptReact);
+  assert.equal(keptReact.level, 5);
+  assert.equal(keptReact.notes, "Custom user note");
+  assert.equal(keptReact.source, "manual");
+
+  // Docker (2 -> 5) is upgraded without overwriting its source
+  const upgradedDocker = merged.skills.find((s) => s.id === "5");
+  assert.ok(upgradedDocker);
+  assert.equal(upgradedDocker.level, 5);
+  assert.equal(upgradedDocker.source, "manual");
+  assert.equal(upgradedDocker.notes, "5 years Docker in prod");
+
+  // Out-of-taxonomy PyTorch keeps enrichment parentName and taxonomyId null
+  const addedPytorch = merged.added.find((s) => s.name === "PyTorch");
+  assert.ok(addedPytorch);
+  assert.equal(addedPytorch.taxonomyId, null);
+  assert.equal(addedPytorch.parentName, "Python");
+
+  // 2. Uncertain fallback level (default 3) must NOT upgrade an existing level 2 skill
+  const fallbackAttempt = mergeSkillsIntoList(existing, [
+    {
+      name: "Docker",
+      level: 3,
+      source: "text",
+      isFallbackLevel: true,
+      notes: "Mentioned without depth",
+    },
+  ]);
+  assert.equal(fallbackAttempt.updated.length, 0);
+  assert.equal(fallbackAttempt.skipped.length, 1);
+  assert.equal(fallbackAttempt.skills.find((s) => s.id === "5")?.level, 2);
+
+  // 3. Manual source CAN both raise and lower an existing skill's level
+  const manualLower = mergeSkillsIntoList(existing, [
+    { name: "TypeScript", level: 1, source: "manual", notes: "Reset manually" },
+  ]);
+  assert.equal(manualLower.updated.length, 1);
+  assert.equal(manualLower.skills.find((s) => s.id === "2")?.level, 1);
+});
+
+test("reconcileGaps computes exact levels, deltas, statuses, focusAreas, and ordering", () => {
+  const current: SkillEntry[] = [
+    makeSkillEntry({ id: "1", name: "React", level: 3 }),
+    makeSkillEntry({ id: "2", name: "TypeScript", level: 4, taxonomyId: 26 }),
+  ];
+
+  const gaps = reconcileGaps(
+    [
+      {
+        skillName: "TypeScript",
+        requiredLevel: 4,
+        rationale: "Typed code",
+        focusAreas: [],
+      },
+      {
+        skillName: "React.js",
+        requiredLevel: 5,
+        rationale: "Lead frontend",
+        focusAreas: ["Concurrent rendering", "Performance profiling"],
+      },
+      {
+        skillName: "Rust",
+        requiredLevel: 3,
+        rationale: "Systems layer",
+        focusAreas: ["Ownership & borrowing"],
+      },
+    ],
+    current
+  );
+
+  assert.equal(gaps.length, 3);
+  assert.equal(gaps[0].skillName, "Rust");
+  assert.equal(gaps[0].status, "missing");
+  assert.equal(gaps[0].currentLevel, 0);
+  assert.equal(gaps[0].gapDelta, 3);
+  assert.deepEqual(gaps[0].focusAreas, ["Ownership & borrowing"]);
+
+  assert.equal(gaps[1].skillName, "React.js");
+  assert.equal(gaps[1].status, "needs_level_up");
+  assert.equal(gaps[1].currentLevel, 3);
+  assert.equal(gaps[1].gapDelta, 2);
+  assert.deepEqual(gaps[1].focusAreas, [
+    "Concurrent rendering",
+    "Performance profiling",
+  ]);
+
+  assert.equal(gaps[2].skillName, "TypeScript");
+  assert.equal(gaps[2].status, "met");
+  assert.equal(gaps[2].gapDelta, 0);
+  assert.equal(gaps[2].focusAreas, undefined);
+});
+
+test("assembleLearningPath supports tutorial/video/course resources, sanitizes URLs, and respects targetTimeline", () => {
+  const assembled = assembleLearningPath(
+    {
+      estimatedTimeline: "6 weeks",
+      steps: [
+        {
+          title: "Rust Basics",
+          description: "Learn ownership",
+          targetSkill: "Rust",
+          targetLevel: 3,
+          estimatedHours: 10,
+          resources: [
+            { title: "Rust Book", url: "https://doc.rust-lang.org/book/", type: "doc" },
+            { title: "MIT Systems Lecture", url: "https://ocw.mit.edu", type: "course" },
+            { title: "Fireship Rust Video", url: "https://www.youtube.com/@Fireship", type: "video" },
+            { title: "Bad link", url: "javascript:alert(1)", type: "tutorial" },
+            {
+              title: "Grounding redirect",
+              url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc123",
+              type: "article",
+            },
+          ],
+          subSteps: [
+            {
+              title: "Read chapters 1-4",
+              description: "Ownership and borrowing",
+              estimatedHours: 2.5,
+              resources: [],
+            },
+            {
+              title: "Build CLI tool",
+              description: "Practice structs",
+              estimatedHours: 3.5,
+              resources: [],
+            },
+          ],
+        },
+        {
+          title: "React Integration",
+          description: "Bridge frontend",
+          targetSkill: "React",
+          targetLevel: 4,
+          estimatedHours: 4,
+          resources: [],
+          subSteps: [
+            {
+              title: "Wire API",
+              description: "Connect client",
+              estimatedHours: 2,
+              resources: [],
+            },
+            {
+              title: "Add tests",
+              description: "Verify flows",
+              estimatedHours: 2,
+              resources: [],
+            },
+          ],
+        },
+      ],
+    },
+    [],
+    "3 weeks"
+  );
+
+  assert.equal(assembled.estimatedTimeline, "3 weeks");
+  assert.equal(assembled.steps.length, 2);
+  assert.equal(assembled.steps[0].order, 1);
+  assert.equal(assembled.steps[0].estimatedHours, 6);
+  assert.equal(assembled.steps[0].resources[0].url, "https://doc.rust-lang.org/book/");
+  assert.equal(assembled.steps[0].resources[1].type, "course");
+  assert.equal(assembled.steps[0].resources[2].type, "video");
+  assert.equal(assembled.steps[0].resources[3].url, undefined);
+  assert.equal(assembled.steps[0].resources[4].url, undefined);
+  assert.equal(assembled.steps[1].targetSkill, "React.js");
+});
+
+test("extractGroundedSources filters redirect URLs, invalid URLs, and deduplicates", () => {
+  const sources = extractGroundedSources([
+    { title: "React Docs", url: "https://react.dev/learn" },
+    { title: "React Docs Duplicate", url: "https://react.dev/learn" },
+    {
+      title: "MIT OCW Systems",
+      url: "https://vertexaisearch.cloud.google.com/grounding-api-redirect/token123",
+    },
+    { title: "Bad protocol", url: "ftp://example.com/file" },
+    { title: "", url: "https://nodejs.org/en/docs" },
+  ]);
+
+  assert.equal(sources.length, 3);
+  assert.deepEqual(sources[0], {
+    title: "React Docs",
+    url: "https://react.dev/learn",
+  });
+  assert.deepEqual(sources[1], { title: "MIT OCW Systems" });
+  assert.deepEqual(sources[2], {
+    title: "nodejs.org",
+    url: "https://nodejs.org/en/docs",
+  });
+});
+
+test("shouldDegradeWebSearchError rethrows auth/quota/config errors and degrades on unsupported/timeouts", () => {
+  assert.equal(
+    shouldDegradeWebSearchError(new AgentConfigurationError("Missing key")),
+    false
+  );
+  assert.equal(
+    shouldDegradeWebSearchError(
+      new APICallError({
+        message: "Unauthorized",
+        url: "https://generativelanguage.googleapis.com",
+        requestBodyValues: {},
+        statusCode: 401,
+      })
+    ),
+    false
+  );
+  assert.equal(
+    shouldDegradeWebSearchError(
+      new RetryError({
+        message: "Rate limited",
+        reason: "maxRetriesExceeded",
+        errors: [
+          new APICallError({
+            message: "Too many requests",
+            url: "https://generativelanguage.googleapis.com",
+            requestBodyValues: {},
+            statusCode: 429,
+          }),
+        ],
+      })
+    ),
+    false
+  );
+  assert.equal(
+    shouldDegradeWebSearchError(
+      new APICallError({
+        message: "Tool unsupported",
+        url: "https://generativelanguage.googleapis.com",
+        requestBodyValues: {},
+        statusCode: 400,
+      })
+    ),
+    true
+  );
+
+  const timeoutErr = new Error("Aborted");
+  timeoutErr.name = "TimeoutError";
+  assert.equal(shouldDegradeWebSearchError(timeoutErr), true);
+});
+
+test("isWebSearchEnabled defaults to true and respects GEMINI_ENABLE_WEB_SEARCH", () => {
+  const prev = process.env.GEMINI_ENABLE_WEB_SEARCH;
+  try {
+    delete process.env.GEMINI_ENABLE_WEB_SEARCH;
+    assert.equal(isWebSearchEnabled(), true);
+
+    process.env.GEMINI_ENABLE_WEB_SEARCH = "false";
+    assert.equal(isWebSearchEnabled(), false);
+
+    process.env.GEMINI_ENABLE_WEB_SEARCH = "0";
+    assert.equal(isWebSearchEnabled(), false);
+
+    process.env.GEMINI_ENABLE_WEB_SEARCH = "true";
+    assert.equal(isWebSearchEnabled(), true);
+  } finally {
+    if (prev === undefined) {
+      delete process.env.GEMINI_ENABLE_WEB_SEARCH;
+    } else {
+      process.env.GEMINI_ENABLE_WEB_SEARCH = prev;
+    }
+  }
+});
+
+test("mergeRefreshedSteps preserves completed modules and renumbers remaining modules", () => {
+  const existingSteps = [
+    {
+      id: "done-mod-1",
+      order: 1,
+      title: "Completed Module",
+      description: "Already finished",
+      targetSkill: "TypeScript",
+      targetLevel: 4 as const,
+      estimatedHours: 5,
+      resources: [],
+      subSteps: [
+        {
+          id: "sub-1",
+          order: 1,
+          title: "Sub 1",
+          done: true,
+          completedAt: "2026-12-06T01:00:00.000Z",
+          notes: "Done note",
+          resources: [],
+        },
+      ],
+      done: true,
+      completedAt: "2026-12-06T01:00:00.000Z",
+      notes: "Module note",
+    },
+    {
+      id: "todo-mod-2",
+      order: 2,
+      title: "Old Incomplete Module",
+      description: "Replaced by refresh",
+      targetSkill: "Docker",
+      targetLevel: 3 as const,
+      estimatedHours: 4,
+      resources: [],
+      subSteps: [],
+      done: false,
+      completedAt: null,
+      notes: "",
+    },
+  ];
+
+  const generatedSteps = [
+    {
+      id: "new-mod-1",
+      order: 1,
+      title: "New Node.js Module",
+      description: "Added after skill update",
+      targetSkill: "Node.js",
+      targetLevel: 4 as const,
+      estimatedHours: 6,
+      resources: [],
+      subSteps: [],
+      done: false,
+      completedAt: null,
+      notes: "",
+    },
+  ];
+
+  const merged = mergeRefreshedSteps(existingSteps, generatedSteps);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, "done-mod-1");
+  assert.equal(merged[0].order, 1);
+  assert.equal(merged[0].done, true);
+  assert.equal(merged[0].notes, "Module note");
+  assert.equal(merged[1].id, "new-mod-1");
+  assert.equal(merged[1].order, 2);
+  assert.equal(merged[1].done, false);
+});
+
+test("formatAgentError handles typed errors and redacts API keys", () => {
+  assert.match(
+    formatAgentError(new AgentConfigurationError("Missing key")),
+    /Missing key/
+  );
+  assert.match(
+    formatAgentError(new DocumentParseError("Encrypted PDF")),
+    /Encrypted PDF/
+  );
+  assert.match(
+    formatAgentError(
+      new APICallError({
+        message: "Unauthorized",
+        url: "https://generativelanguage.googleapis.com",
+        requestBodyValues: {},
+        statusCode: 401,
+      })
+    ),
+    /Invalid Gemini API key/
+  );
+  assert.match(
+    formatAgentError(
+      new APICallError({
+        message: "Too many requests",
+        url: "https://generativelanguage.googleapis.com",
+        requestBodyValues: {},
+        statusCode: 429,
+      })
+    ),
+    /rate limit/i
+  );
+  assert.match(
+    formatAgentError(
+      new APICallError({
+        message: "Not found",
+        url: "https://generativelanguage.googleapis.com",
+        requestBodyValues: {},
+        statusCode: 404,
+      })
+    ),
+    /GEMINI_MODEL/
+  );
+  assert.match(
+    formatAgentError(new NoOutputGeneratedError({ message: "bad output" })),
+    /unexpected response format/i
+  );
+
+  const timeoutErr = new Error("Aborted");
+  timeoutErr.name = "TimeoutError";
+  assert.match(formatAgentError(timeoutErr), /timed out/i);
+
+  const leaked = formatAgentError(
+    new Error("Failed with key AIzaSyDummyKeyValue1234567890abcdef")
+  );
+  assert.ok(!leaked.includes("AIzaSy"));
+  assert.match(leaked, /\[REDACTED_KEY\]/);
+});
+
+test("@firecrawl/anydoc native bindings load in Node.js", () => {
+  assert.equal(typeof toMarkdownBytes, "function");
+});

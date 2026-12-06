@@ -7,6 +7,7 @@ import {
   ChevronRightIcon,
   ClockIcon,
   ExternalLinkIcon,
+  SlidersHorizontalIcon,
   StickyNoteIcon,
   XIcon,
 } from "lucide-react";
@@ -29,6 +30,7 @@ import {
   type LearningStep,
   type LearningSubStep,
   SKILL_LEVEL_META,
+  type SkillLevel,
 } from "@/lib/types";
 
 function isSafeHttpUrl(url?: string): url is string {
@@ -81,12 +83,17 @@ interface LearningStepsListProps {
   pathId: string;
   steps: LearningStep[];
   onPathUpdated: (path: LearningPath) => void;
+  onUpdateSkillInRubric?: (
+    skillName: string,
+    suggestedLevel: SkillLevel
+  ) => void;
 }
 
 export function LearningStepsList({
   pathId,
   steps,
   onPathUpdated,
+  onUpdateSkillInRubric,
 }: LearningStepsListProps) {
   const [editingKey, setEditingKey] = React.useState<string | null>(null);
   const [notesDraft, setNotesDraft] = React.useState("");
@@ -152,6 +159,18 @@ export function LearningStepsList({
       }
       const data = (await res.json()) as { path: LearningPath };
       onPathUpdated(data.path);
+      if (nextDone && onUpdateSkillInRubric) {
+        toast.add({
+          title: "Module completed",
+          description: `Update ${step.targetSkill} in your rubric so future paths reflect it?`,
+          type: "success",
+          actionProps: {
+            children: "Update rubric",
+            onClick: () =>
+              onUpdateSkillInRubric(step.targetSkill, step.targetLevel),
+          },
+        });
+      }
     } finally {
       setSavingKey(null);
     }
@@ -212,6 +231,18 @@ export function LearningStepsList({
       }
       const data = (await res.json()) as { path: LearningPath };
       onPathUpdated(data.path);
+      if (nextDone && onUpdateSkillInRubric) {
+        toast.add({
+          title: "Module completed",
+          description: `Update ${step.targetSkill} in your rubric so future paths reflect it?`,
+          type: "success",
+          actionProps: {
+            children: "Update rubric",
+            onClick: () =>
+              onUpdateSkillInRubric(step.targetSkill, step.targetLevel),
+          },
+        });
+      }
     } finally {
       setSavingKey(null);
     }
@@ -395,7 +426,7 @@ export function LearningStepsList({
                       </div>
                     </div>
                   ) : (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         size="sm"
                         variant="ghost"
@@ -407,6 +438,21 @@ export function LearningStepsList({
                         <StickyNoteIcon data-icon="inline-start" />
                         {step.notes ? "Edit Module Notes" : "Add Module Notes"}
                       </Button>
+                      {onUpdateSkillInRubric && (
+                        <Button
+                          size="sm"
+                          variant={step.done ? "outline" : "ghost"}
+                          onClick={() =>
+                            onUpdateSkillInRubric(
+                              step.targetSkill,
+                              step.targetLevel
+                            )
+                          }
+                        >
+                          <SlidersHorizontalIcon data-icon="inline-start" />
+                          Update {step.targetSkill} in Rubric
+                        </Button>
+                      )}
                     </div>
                   )}
 

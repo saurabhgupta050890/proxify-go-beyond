@@ -10,12 +10,18 @@ import {
   CompassIcon,
   PauseIcon,
   PlayIcon,
+  RefreshCwIcon,
+  SlidersHorizontalIcon,
+  SparklesIcon,
   StickyNoteIcon,
   Trash2Icon,
 } from "lucide-react";
 
+import { useAgentJobs } from "@/components/agent-jobs-provider";
 import { GapAnalysisCard } from "@/components/paths/gap-analysis-card";
 import { LearningStepsList } from "@/components/paths/learning-steps-list";
+import { UpdateRubricSkillsDialog } from "@/components/paths/update-rubric-skill-dialog";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -49,9 +55,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import {
+  type AgentJob,
   GOAL_TYPE_META,
   type LearningPath,
   type LearningPathStatus,
+  type SkillEntry,
+  type SkillLevel,
   computePathProgress,
 } from "@/lib/types";
 
@@ -66,7 +75,9 @@ const STATUS_BADGE_MAP: Record<
 
 export function PathDetail({ id }: { id: string }) {
   const router = useRouter();
+  const { activeJobs, pathsVersion, skillsVersion, trackJob } = useAgentJobs();
   const [path, setPath] = React.useState<LearningPath | null>(null);
+  const [currentSkills, setCurrentSkills] = React.useState<SkillEntry[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [notFound, setNotFound] = React.useState(false);
 
@@ -76,21 +87,45 @@ export function PathDetail({ id }: { id: string }) {
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
 
+  // Manual path refresh & in-path rubric update state
+  const [refreshOpen, setRefreshOpen] = React.useState(false);
+  const [refreshingRequest, setRefreshingRequest] = React.useState(false);
+  const [rubricDialogOpen, setRubricDialogOpen] = React.useState(false);
+  const [focusSkillName, setFocusSkillName] = React.useState<string | null>(
+    null
+  );
+  const [suggestedLevel, setSuggestedLevel] = React.useState<SkillLevel | null>(
+    null
+  );
+
   React.useEffect(() => {
     let cancelled = false;
     async function load() {
-      setLoading(true);
+      setLoading((prev) => (path === null ? true : prev));
       try {
-        const res = await fetch(`/api/paths/${id}`, { cache: "no-store" });
-        if (res.status === 404) {
+        const [pathRes, skillsRes] = await Promise.all([
+          fetch(`/api/paths/${id}`, { cache: "no-store" }),
+          fetch("/api/skills", { cache: "no-store" }),
+        ]);
+
+        if (pathRes.status === 404) {
           if (!cancelled) setNotFound(true);
           return;
         }
-        if (!res.ok) return;
-        const data = (await res.json()) as { path: LearningPath };
-        if (!cancelled) {
-          setPath(data.path);
-          setNotesDraft(data.path.notes);
+        if (pathRes.ok) {
+          const data = (await pathRes.json()) as { path: LearningPath };
+          if (!cancelled) {
+            setPath(data.path);
+            setNotesDraft(data.path.notes);
+          }
+        }
+        if (skillsRes.ok) {
+          const skillsData = (await skillsRes.json()) as {
+            skills: SkillEntry[];
+          };
+          if (!cancelled) {
+            setCurrentSkills(skillsData.skills);
+          }
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -100,7 +135,8 @@ export function PathDetail({ id }: { id: string }) {
     return () => {
       cancelled = true;
     };
-  }, [id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, pathsVersion, skillsVersion]);
 
   const updateStatus = async (status: LearningPathStatus) => {
     if (!path) return;
@@ -157,6 +193,44 @@ export function PathDetail({ id }: { id: string }) {
     }
   };
 
+  const handleConfirmRefresh = async () => {
+    if (!path) return;
+    setRefreshingRequest(true);
+    try {
+      const res = await fetch(`/api/paths/${path.id}/refresh`, {
+        method: "POST",
+      });
+      const data = (await res.json()) as { job?: AgentJob; error?: string };
+      if (!res.ok || !data.job) {
+        toast.add({
+          title: "Refresh failed",
+          description: data.error ?? "Could not start path refresh agent.",
+          type: "error",
+        });
+        return;
+      }
+      trackJob(data.job);
+      setRefreshOpen(false);
+    } catch {
+      toast.add({
+        title: "Network error",
+        description: "Could not start path refresh.",
+        type: "error",
+      });
+    } finally {
+      setRefreshingRequest(false);
+    }
+  };
+
+  const openRubricDialog = (
+    skillName: string | null = null,
+    targetLevel: SkillLevel | null = null
+  ) => {
+    setFocusSkillName(skillName);
+    setSuggestedLevel(targetLevel);
+    setRubricDialogOpen(true);
+  };
+
   if (loading) {
     return (
       <div className="flex flex-col gap-6">
@@ -192,6 +266,15 @@ export function PathDetail({ id }: { id: string }) {
     computePathProgress(path);
   const statusMeta = STATUS_BADGE_MAP[path.status];
   const hasSubSteps = path.steps.some((s) => (s.subSteps?.length ?? 0) > 0);
+  const activeRefreshJob = activeJobs.find(
+    (job) => job.type === "refresh_path" && job.retryPayload?.pathId === path.id
+  );
+  const isRefreshing = refreshingRequest || Boolean(activeRefreshJob);
+  const snapshotBaseline =
+    path.skillsSnapshotAt ?? path.lastRefreshedAt ?? path.createdAt;
+  const skillsChangedSinceBuild =
+    path.status !== "completed" &&
+    currentSkills.some((skill) => skill.updatedAt > snapshotBaseline);
 
   return (
     <div className="flex flex-col gap-6">
@@ -230,6 +313,31 @@ export function PathDetail({ id }: { id: string }) {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => openRubricDialog()}
+              >
+                <SlidersHorizontalIcon data-icon="inline-start" />
+                Update Skills
+              </Button>
+
+              {path.status !== "completed" && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isRefreshing}
+                  onClick={() => setRefreshOpen(true)}
+                >
+                  {isRefreshing ? (
+                    <Spinner data-icon="inline-start" />
+                  ) : (
+                    <RefreshCwIcon data-icon="inline-start" />
+                  )}
+                  Refresh Path
+                </Button>
+              )}
+
               {path.status !== "paused" ? (
                 <Button
                   size="sm"
@@ -337,13 +445,91 @@ export function PathDetail({ id }: { id: string }) {
         </CardContent>
       </Card>
 
-      <GapAnalysisCard gaps={path.gaps} />
+      {activeRefreshJob && (
+        <Alert>
+          <Spinner />
+          <AlertTitle>Refreshing learning path in background</AlertTitle>
+          <AlertDescription className="flex flex-col gap-2">
+            <span>
+              {activeRefreshJob.stage} ({activeRefreshJob.progress}%)
+            </span>
+            <Progress value={activeRefreshJob.progress} />
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {!activeRefreshJob && skillsChangedSinceBuild && (
+        <Alert>
+          <SparklesIcon />
+          <AlertTitle>Your skill rubric changed since this path was built</AlertTitle>
+          <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Refresh this path manually to incorporate newly added or updated
+              skills while preserving completed modules.
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isRefreshing}
+              onClick={() => setRefreshOpen(true)}
+            >
+              <RefreshCwIcon data-icon="inline-start" />
+              Refresh Path
+            </Button>
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <GapAnalysisCard
+        gaps={path.gaps}
+        onUpdateSkillInRubric={(skillName, targetLevel) =>
+          openRubricDialog(skillName, targetLevel)
+        }
+      />
 
       <LearningStepsList
         pathId={path.id}
         steps={path.steps}
         onPathUpdated={setPath}
+        onUpdateSkillInRubric={(skillName, targetLevel) =>
+          openRubricDialog(skillName, targetLevel)
+        }
       />
+
+      <UpdateRubricSkillsDialog
+        open={rubricDialogOpen}
+        onOpenChange={setRubricDialogOpen}
+        path={path}
+        currentSkills={currentSkills}
+        focusSkillName={focusSkillName}
+        suggestedLevel={suggestedLevel}
+        onSkillsUpdated={setCurrentSkills}
+      />
+
+      <AlertDialog open={refreshOpen} onOpenChange={setRefreshOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Refresh learning path?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {completedModules > 0
+                ? `Re-runs gap analysis against your latest skill rubric and regenerates remaining modules while keeping your ${completedModules} completed module${completedModules === 1 ? "" : "s"} intact.`
+                : "Re-runs gap analysis and rebuilds modules against your latest skill rubric."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={refreshingRequest}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={refreshingRequest}
+              onClick={() => void handleConfirmRefresh()}
+            >
+              {refreshingRequest && <Spinner data-icon="inline-start" />}
+              Refresh Path
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>

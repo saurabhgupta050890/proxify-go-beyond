@@ -4,10 +4,12 @@ import {
   ArrowRightIcon,
   CheckCircle2Icon,
   CircleAlertIcon,
+  SlidersHorizontalIcon,
   TrendingUpIcon,
 } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -23,6 +25,10 @@ import {
 
 interface GapAnalysisCardProps {
   gaps: SkillGapItem[];
+  onUpdateSkillInRubric?: (
+    skillName: string,
+    suggestedLevel: SkillLevel
+  ) => void;
 }
 
 function LevelMeter({
@@ -63,7 +69,10 @@ function formatLevelLabel(level: number): string {
   return meta ? `${meta.label} (${level})` : `Level ${level}`;
 }
 
-export function GapAnalysisCard({ gaps }: GapAnalysisCardProps) {
+export function GapAnalysisCard({
+  gaps,
+  onUpdateSkillInRubric,
+}: GapAnalysisCardProps) {
   const levelUpGaps = gaps.filter((g) => g.status === "needs_level_up");
   const missingGaps = gaps.filter((g) => g.status === "missing");
   const metSkills = gaps.filter((g) => g.status === "met");
@@ -114,6 +123,33 @@ export function GapAnalysisCard({ gaps }: GapAnalysisCardProps) {
                     requiredLevel={gap.requiredLevel}
                   />
                   <p className="text-sm text-muted-foreground">{gap.rationale}</p>
+                  {gap.focusAreas && gap.focusAreas.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        Focus:
+                      </span>
+                      {gap.focusAreas.map((area) => (
+                        <Badge key={area} variant="secondary" className="text-xs">
+                          {area}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  {onUpdateSkillInRubric && (
+                    <div className="pt-1">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          onUpdateSkillInRubric(gap.skillName, gap.requiredLevel)
+                        }
+                      >
+                        <SlidersHorizontalIcon data-icon="inline-start" />
+                        Update in rubric
+                      </Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -145,6 +181,33 @@ export function GapAnalysisCard({ gaps }: GapAnalysisCardProps) {
                     requiredLevel={gap.requiredLevel}
                   />
                   <p className="text-sm text-muted-foreground">{gap.rationale}</p>
+                  {gap.focusAreas && gap.focusAreas.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <span className="text-xs font-medium text-muted-foreground">
+                        Focus:
+                      </span>
+                      {gap.focusAreas.map((area) => (
+                        <Badge key={area} variant="outline" className="text-xs">
+                          {area}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  {onUpdateSkillInRubric && (
+                    <div className="pt-1">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={() =>
+                          onUpdateSkillInRubric(gap.skillName, gap.requiredLevel)
+                        }
+                      >
+                        <SlidersHorizontalIcon data-icon="inline-start" />
+                        Add to rubric
+                      </Button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

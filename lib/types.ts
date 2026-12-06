@@ -111,10 +111,13 @@ export interface SkillGapItem {
   gapDelta: number;
   status: SkillGapStatus;
   rationale: string;
+  focusAreas?: string[];
 }
 
 export type LearningResourceType =
   | "doc"
+  | "tutorial"
+  | "video"
   | "course"
   | "article"
   | "repo"
@@ -165,9 +168,15 @@ export interface LearningPath {
   steps: LearningStep[];
   createdAt: string;
   updatedAt: string;
+  lastRefreshedAt?: string;
+  skillsSnapshotAt?: string;
 }
 
-export type AgentJobType = "extract_text" | "extract_resume" | "generate_path";
+export type AgentJobType =
+  | "extract_text"
+  | "extract_resume"
+  | "generate_path"
+  | "refresh_path";
 
 export type AgentJobStatus = "queued" | "running" | "completed" | "failed";
 

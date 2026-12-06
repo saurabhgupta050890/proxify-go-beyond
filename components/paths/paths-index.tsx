@@ -147,7 +147,10 @@ export function PathsIndex() {
   }, [paths, statusFilter]);
 
   const generatingJobs = React.useMemo(
-    () => activeJobs.filter((job) => job.type === "generate_path"),
+    () =>
+      activeJobs.filter(
+        (job) => job.type === "generate_path" || job.type === "refresh_path"
+      ),
     [activeJobs]
   );
 

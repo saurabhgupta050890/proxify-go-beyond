@@ -7,8 +7,8 @@
 | Stack you built in | TypeScript (Node.js) — Next.js 16 (App Router), React 19, Tailwind CSS v4, shadcn/ui (Base UI) |
 | Interface (API, CLI, UI, other) | Web UI + Next.js Route Handlers (API) |
 | Coding agent(s) and model(s) | Google Antigravity (Gemini) |
-| LLM used in the agent feature | TBD (not yet integrated in initial setup) |
-| Extensions built, if any | None yet |
+| LLM used in the agent feature | Google Gemini (`gemini-flash-latest` via Vercel AI SDK + `@ai-sdk/google`, with Google Search grounding) |
+| Extensions built, if any | Local resume-to-Markdown conversion (`@firecrawl/anydoc`), live Google Search resource grounding, manual path refresh preserving completed modules, in-path manual skill rubric sync |
 
 ## Decisions
 
@@ -71,3 +71,39 @@
 - **Agent's role:** Built job runner, API routes, global tracker, and fixed a Next.js 16 `cacheComponents` hydration mismatch by isolating `usePathname()` inside a dedicated `<Suspense>` boundary.
 - **Commits:** `cfe0e7b`
 - **Looking back:** Non-blocking job tracking and retries set up the UX needed for LLM integration next.
+
+### D6. Use Vercel AI SDK + Gemini (`gemini-flash-latest`) and `@firecrawl/anydoc` for additive skill extraction
+
+- **When:** day 2
+- **Area:** architecture, agent, data
+- **Context:** Needed to replace placeholder extractors with a real LLM pipeline supporting pasted text and `.pdf`/`.doc`/`.docx` resumes, alias normalization, contextual scoring, and strictly additive merges.
+- **Options considered:** Direct REST fetch vs `@google/genai` vs Vercel AI SDK (`ai` + `@ai-sdk/google` + `zod`); `mammoth`/`word-extractor` vs `@firecrawl/anydoc`.
+- **Choice:** Vercel AI SDK (`generateText` + `Output.object`), `gemini-flash-latest` default (configurable via `GEMINI_MODEL`, no mock fallback), `@firecrawl/anydoc` (`serverExternalPackages`) for local doc-to-Markdown, alias normalization, upgrade-only merges, and typed error formatting.
+- **Why:** Native TypeScript Zod validation, single-library local document conversion, and clean retry/error boundaries without extra sidecars; steered away from `mammoth`/binary uploads toward `@firecrawl/anydoc` and upgrade-only levels (manual-only lowering/removal).
+- **Agent's role:** Proposed Vercel AI SDK + Gemini, implemented `@firecrawl/anydoc` parser, taxonomy aliases, upgrade-only store merge, typed error classifier, and unit tests.
+- **Commits:** TBD
+- **Looking back:** `@firecrawl/anydoc` eliminated temp file storage and made retries stateless.
+
+### D7. Three-stage learning path agent with live Google Search grounding
+
+- **When:** day 2
+- **Area:** architecture, agent
+- **Context:** Learning paths needed profile-aligned skill gaps (e.g. JavaScript base -> Node.js for Full Stack), granular modules for existing-skill gaps, and real verified docs/tutorials/video/course links without Gemini tool + JSON-schema conflicts.
+- **Options considered:** Single-shot structured generation; 2-stage JSON-only pipeline; 3-stage pipeline separating Stage 2 live `google_search` from Stage 3 `Output.object`.
+- **Choice:** Stage 1 gap analysis (`focusAreas` + deterministic `reconcileGaps`), Stage 2 live `google_search` grounding (`GEMINI_ENABLE_WEB_SEARCH`, graceful degradation on unsupported/timeouts while rethrowing auth/quota errors), Stage 3 structured curriculum with `doc`/`tutorial`/`video`/`course` resources.
+- **Why:** Separating web search from `Output.object` avoids Gemini's tool + `response_schema` 400 error across Flash models while grounding resources in real search results and stripping temporary redirect URLs.
+- **Agent's role:** Designed and implemented the 3-stage pipeline, prompt rules, URL sanitization, and unit tests.
+- **Commits:** TBD
+- **Looking back:** Separating search from structured synthesis makes the pipeline resilient across Gemini models.
+
+### D8. Manual path refresh (preserving completed modules) and in-path skill rubric updates
+
+- **When:** day 2
+- **Area:** interface, architecture, data
+- **Context:** Users who update skills or re-upload resumes need to refresh active/paused paths without losing completed progress, and update their rubric as they complete modules—both explicitly manual.
+- **Options considered:** Automatic background path/rubric rewrites vs explicit manual triggers with confirmation and progress preservation.
+- **Choice:** `POST /api/paths/[id]/refresh` with `mergeRefreshedSteps` preserving completed modules, a rubric-changed banner + `"Refresh Path"` action on `PathDetail`, and `UpdateRubricSkillsDialog` wired to header, gap cards, and modules.
+- **Why:** Prevents surprising silent overwrites of user progress or skill levels while keeping the rubric and active paths synchronized on user demand.
+- **Agent's role:** Added refresh endpoint, async `refresh_path` job runner, `UpdateRubricSkillsDialog`, `PathDetail` banners, and unit tests.
+- **Commits:** TBD
+- **Looking back:** Explicit manual sync keeps user agency intact alongside async background agents.

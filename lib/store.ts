@@ -2,7 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { findTaxonomySkillByName } from "@/lib/taxonomy";
+import {
+  resolveCanonicalSkillName,
+  resolveEnrichedParentName,
+} from "@/lib/taxonomy";
 import {
   type AgentJob,
   type AppStore,
@@ -47,6 +50,8 @@ function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
 
 const VALID_RESOURCE_TYPES = new Set<LearningResourceType>([
   "doc",
+  "tutorial",
+  "video",
   "course",
   "article",
   "repo",
@@ -149,32 +154,50 @@ export interface UpsertSkillInput {
   level?: SkillLevel;
   source: SkillSource;
   notes?: string;
+  parentName?: string | null;
+  isFallbackLevel?: boolean;
 }
 
-export async function upsertSkills(inputs: UpsertSkillInput[]): Promise<{
+export interface MergeSkillsResult {
+  skills: SkillEntry[];
   added: SkillEntry[];
   updated: SkillEntry[];
+  skipped: SkillEntry[];
   allAffectedIds: string[];
-}> {
-  return mutateStore((store) => {
-    const now = new Date().toISOString();
-    const added: SkillEntry[] = [];
-    const updated: SkillEntry[] = [];
-    const allAffectedIds: string[] = [];
+}
 
-    for (const input of inputs) {
-      const cleanName = input.name.trim();
-      if (!cleanName) continue;
+/**
+ * Pure additive merge helper for skill upserts.
+ * - Automated sources ("text", "resume") NEVER remove or lower existing rubric skills,
+ *   but WILL upgrade an existing skill's level when a non-fallback extraction suggests a higher level.
+ * - Manual additions ("manual") may raise or lower level and update notes on an existing skill.
+ * - Canonicalizes names via skills.json aliases so "React" and "React.js" map identically.
+ */
+export function mergeSkillsIntoList(
+  existingSkills: SkillEntry[],
+  inputs: UpsertSkillInput[],
+  now: string = new Date().toISOString()
+): MergeSkillsResult {
+  const nextSkills = existingSkills.map((entry) => ({ ...entry }));
+  const added: SkillEntry[] = [];
+  const updated: SkillEntry[] = [];
+  const skipped: SkillEntry[] = [];
+  const allAffectedIds: string[] = [];
 
-      const taxonomyMatch = findTaxonomySkillByName(cleanName);
-      const canonicalName = taxonomyMatch?.name ?? cleanName;
-      const existing = store.skills.find(
-        (s) => s.name.trim().toLowerCase() === canonicalName.toLowerCase()
-      );
+  for (const input of inputs) {
+    const { canonicalName, taxonomyMatch } = resolveCanonicalSkillName(input.name);
+    if (!canonicalName) continue;
 
-      if (existing) {
+    const existing = nextSkills.find(
+      (s) =>
+        resolveCanonicalSkillName(s.name).canonicalName.toLowerCase() ===
+        canonicalName.toLowerCase()
+    );
+
+    if (existing) {
+      if (input.source === "manual") {
         let changed = false;
-        if (input.level !== undefined && input.source === "manual") {
+        if (input.level !== undefined) {
           existing.level = normalizeSkillLevel(input.level);
           changed = true;
         }
@@ -185,30 +208,79 @@ export async function upsertSkills(inputs: UpsertSkillInput[]): Promise<{
         if (changed) {
           existing.updatedAt = now;
           updated.push(existing);
+        } else {
+          skipped.push(existing);
         }
-        allAffectedIds.push(existing.id);
       } else {
-        const entry: SkillEntry = {
-          id: crypto.randomUUID(),
-          name: canonicalName,
-          taxonomyId: taxonomyMatch?.id ?? null,
-          parentName: taxonomyMatch?.parentName ?? null,
-          level:
-            input.level !== undefined
-              ? normalizeSkillLevel(input.level)
-              : DEFAULT_SKILL_LEVEL,
-          source: input.source,
-          notes: input.notes?.trim() ?? "",
-          addedAt: now,
-          updatedAt: now,
-        };
-        store.skills.unshift(entry);
-        added.push(entry);
-        allAffectedIds.push(entry.id);
+        // Additive upgrade-only rule for text/resume extraction:
+        // never lower existing level, never overwrite existing notes/source,
+        // and ignore uncertain fallback levels when comparing against existing level.
+        const incomingLevel =
+          input.level !== undefined ? normalizeSkillLevel(input.level) : null;
+        if (
+          incomingLevel !== null &&
+          !input.isFallbackLevel &&
+          incomingLevel > existing.level
+        ) {
+          existing.level = incomingLevel;
+          existing.updatedAt = now;
+          if (existing.notes.trim() === "" && input.notes?.trim()) {
+            existing.notes = input.notes.trim();
+          }
+          updated.push(existing);
+        } else {
+          skipped.push(existing);
+        }
       }
-    }
+      allAffectedIds.push(existing.id);
+    } else {
+      const enrichedParent = taxonomyMatch
+        ? taxonomyMatch.parentName
+        : resolveEnrichedParentName(input.parentName);
+      const safeParent =
+        enrichedParent &&
+        enrichedParent.toLowerCase() !== canonicalName.toLowerCase()
+          ? enrichedParent
+          : null;
 
-    return { added, updated, allAffectedIds };
+      const entry: SkillEntry = {
+        id: crypto.randomUUID(),
+        name: canonicalName,
+        taxonomyId: taxonomyMatch?.id ?? null,
+        parentName: safeParent,
+        level:
+          input.level !== undefined
+            ? normalizeSkillLevel(input.level)
+            : DEFAULT_SKILL_LEVEL,
+        source: input.source,
+        notes: input.notes?.trim() ?? "",
+        addedAt: now,
+        updatedAt: now,
+      };
+      nextSkills.unshift(entry);
+      added.push(entry);
+      allAffectedIds.push(entry.id);
+    }
+  }
+
+  return { skills: nextSkills, added, updated, skipped, allAffectedIds };
+}
+
+export async function upsertSkills(inputs: UpsertSkillInput[]): Promise<{
+  added: SkillEntry[];
+  updated: SkillEntry[];
+  skipped: SkillEntry[];
+  allAffectedIds: string[];
+}> {
+  return mutateStore((store) => {
+    const merged = mergeSkillsIntoList(store.skills, inputs);
+    store.skills = merged.skills;
+    return {
+      added: merged.added,
+      updated: merged.updated,
+      skipped: merged.skipped,
+      allAffectedIds: merged.allAffectedIds,
+    };
   });
 }
 
@@ -221,10 +293,14 @@ export async function updateSkill(
     if (!skill) return null;
 
     if (patch.name !== undefined && patch.name.trim() !== "") {
-      const taxonomyMatch = findTaxonomySkillByName(patch.name);
-      skill.name = taxonomyMatch?.name ?? patch.name.trim();
-      skill.taxonomyId = taxonomyMatch?.id ?? null;
-      skill.parentName = taxonomyMatch?.parentName ?? null;
+      const { canonicalName, taxonomyMatch } = resolveCanonicalSkillName(
+        patch.name
+      );
+      if (canonicalName) {
+        skill.name = canonicalName;
+        skill.taxonomyId = taxonomyMatch?.id ?? null;
+        skill.parentName = taxonomyMatch?.parentName ?? null;
+      }
     }
     if (patch.level !== undefined) {
       skill.level = normalizeSkillLevel(patch.level);
@@ -277,6 +353,7 @@ export interface CreateLearningPathInput {
   notes?: string;
   gaps: SkillGapItem[];
   steps: LearningStep[];
+  skillsSnapshotAt?: string;
 }
 
 export async function createLearningPath(
@@ -296,9 +373,34 @@ export async function createLearningPath(
       steps: input.steps,
       createdAt: now,
       updatedAt: now,
+      skillsSnapshotAt: input.skillsSnapshotAt ?? now,
     };
     store.paths.unshift(newPath);
     return newPath;
+  });
+}
+
+export async function refreshLearningPathContent(
+  id: string,
+  update: {
+    estimatedTimeline: string;
+    gaps: SkillGapItem[];
+    steps: LearningStep[];
+    skillsSnapshotAt?: string;
+  }
+): Promise<LearningPath | null> {
+  return mutateStore((store) => {
+    const target = store.paths.find((p) => p.id === id);
+    if (!target) return null;
+
+    const now = new Date().toISOString();
+    target.estimatedTimeline = update.estimatedTimeline;
+    target.gaps = update.gaps;
+    target.steps = update.steps;
+    target.lastRefreshedAt = now;
+    target.skillsSnapshotAt = update.skillsSnapshotAt ?? now;
+    target.updatedAt = now;
+    return target;
   });
 }
 

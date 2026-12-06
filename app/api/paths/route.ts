@@ -1,4 +1,4 @@
-import { connection, NextRequest, NextResponse } from "next/server";
+import { after, connection, NextRequest, NextResponse } from "next/server";
 
 import { enqueueLearningPathJob } from "@/lib/agents/runner";
 import { getLearningPaths, readStore } from "@/lib/store";
@@ -67,12 +67,15 @@ export async function POST(request: Request) {
       );
     }
 
-    const job = await enqueueLearningPathJob({
-      goalTitle,
-      goalDescription,
-      goalType,
-      targetTimeline: body.targetTimeline?.trim(),
-    });
+    const job = await enqueueLearningPathJob(
+      {
+        goalTitle,
+        goalDescription,
+        goalType,
+        targetTimeline: body.targetTimeline?.trim(),
+      },
+      (task) => after(task)
+    );
 
     return NextResponse.json({ job }, { status: 202 });
   } catch {

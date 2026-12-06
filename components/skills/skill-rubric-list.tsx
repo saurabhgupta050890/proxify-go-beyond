@@ -198,7 +198,7 @@ export function SkillRubricList({
                         {SOURCE_LABELS[skill.source]}
                       </Badge>
                       {isHighlighted && (
-                        <Badge variant="default">New</Badge>
+                        <Badge variant="default">Extracted</Badge>
                       )}
                     </div>
 

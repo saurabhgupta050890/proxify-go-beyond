@@ -74,14 +74,22 @@ export function AgentJobsProvider({
                   "Your skill rubric has been updated. Review proficiency levels anytime.",
                 type: "success",
               });
-            } else if (job.type === "generate_path") {
+            } else if (
+              job.type === "generate_path" ||
+              job.type === "refresh_path"
+            ) {
               pathChanged = true;
               const targetPathId = job.resultPathId;
+              const isRefresh = job.type === "refresh_path";
               toast.add({
-                title: "Learning path ready",
+                title: isRefresh
+                  ? "Learning path refreshed"
+                  : "Learning path ready",
                 description:
                   job.resultSummary ??
-                  "Gap analysis and learning steps are ready.",
+                  (isRefresh
+                    ? "Gap analysis and remaining steps updated."
+                    : "Gap analysis and learning steps are ready."),
                 type: "success",
                 actionProps: targetPathId
                   ? {

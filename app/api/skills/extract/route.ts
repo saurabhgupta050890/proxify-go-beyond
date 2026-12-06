@@ -1,19 +1,17 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 
+import {
+  ALLOWED_RESUME_EXTENSIONS,
+  convertUploadedResumeToMarkdown,
+  getFileExtension,
+} from "@/lib/agents/document-parser";
+import { DocumentParseError } from "@/lib/agents/errors";
 import {
   enqueueResumeExtractionJob,
   enqueueTextExtractionJob,
 } from "@/lib/agents/runner";
 
-const ALLOWED_EXTENSIONS = new Set([".pdf", ".doc", ".docx", ".md", ".txt"]);
-const TEXT_EXTENSIONS = new Set([".md", ".txt"]);
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10MB
-
-function getExtension(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  if (dot === -1) return "";
-  return filename.slice(dot).toLowerCase();
-}
 
 export async function POST(request: Request) {
   try {
@@ -30,8 +28,8 @@ export async function POST(request: Request) {
         );
       }
 
-      const ext = getExtension(file.name);
-      if (!ALLOWED_EXTENSIONS.has(ext)) {
+      const ext = getFileExtension(file.name);
+      if (!ALLOWED_RESUME_EXTENSIONS.has(ext)) {
         return NextResponse.json(
           {
             error:
@@ -48,16 +46,25 @@ export async function POST(request: Request) {
         );
       }
 
-      const textContent = TEXT_EXTENSIONS.has(ext)
-        ? await file.text()
-        : undefined;
+      let markdown: string;
+      try {
+        markdown = await convertUploadedResumeToMarkdown(file);
+      } catch (error) {
+        if (error instanceof DocumentParseError) {
+          return NextResponse.json({ error: error.message }, { status: 400 });
+        }
+        throw error;
+      }
 
-      const job = await enqueueResumeExtractionJob({
-        name: file.name,
-        mimeType: file.type || "application/octet-stream",
-        size: file.size,
-        textContent,
-      });
+      const job = await enqueueResumeExtractionJob(
+        {
+          name: file.name,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size,
+          textContent: markdown,
+        },
+        (task) => after(task)
+      );
 
       return NextResponse.json({ job }, { status: 202 });
     }
@@ -72,7 +79,7 @@ export async function POST(request: Request) {
       );
     }
 
-    const job = await enqueueTextExtractionJob(text);
+    const job = await enqueueTextExtractionJob(text, (task) => after(task));
     return NextResponse.json({ job }, { status: 202 });
   } catch {
     return NextResponse.json(

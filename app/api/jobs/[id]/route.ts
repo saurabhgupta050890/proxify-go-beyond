@@ -1,4 +1,4 @@
-import { connection, NextResponse } from "next/server";
+import { after, connection, NextResponse } from "next/server";
 
 import { retryAgentJob } from "@/lib/agents/runner";
 import { dismissJob, getJobById } from "@/lib/store";
@@ -21,7 +21,7 @@ export async function POST(
   ctx: RouteContext<"/api/jobs/[id]">
 ) {
   const { id } = await ctx.params;
-  const job = await retryAgentJob(id);
+  const job = await retryAgentJob(id, (task) => after(task));
   if (!job) {
     return NextResponse.json({ error: "Job not found." }, { status: 404 });
   }
