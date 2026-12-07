@@ -50,12 +50,9 @@ const extractedSkillItemSchema = z.object({
     ),
   level: z
     .number()
-    .int()
-    .min(1)
-    .max(5)
     .nullable()
     .describe(
-      "Contextual proficiency level 1-5 from explicit experience signals, or null when unsure."
+      "Contextual proficiency level (integer 1-5) from explicit experience signals, or null when unsure."
     ),
   levelConfidence: z
     .enum(["high", "medium", "low"])
@@ -73,7 +70,7 @@ const extractedSkillItemSchema = z.object({
     ),
 });
 
-const extractionResultSchema = z.object({
+export const extractionResultSchema = z.object({
   skills: z.array(extractedSkillItemSchema),
 });
 
@@ -124,7 +121,11 @@ export function postProcessExtractedSkills(
       item.level === null || item.levelConfidence === "low";
     const resolvedLevel: SkillLevel = isFallbackLevel
       ? DEFAULT_SKILL_LEVEL
-      : normalizeSkillLevel(item.level);
+      : normalizeSkillLevel(
+          typeof item.level === "number" && Number.isFinite(item.level)
+            ? Math.min(5, Math.max(1, Math.round(item.level)))
+            : item.level
+        );
 
     const resolvedParent = taxonomyMatch
       ? taxonomyMatch.parentName

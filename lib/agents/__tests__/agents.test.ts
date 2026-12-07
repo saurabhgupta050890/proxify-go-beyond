@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { toMarkdownBytes } from "@firecrawl/anydoc";
-import { APICallError, NoOutputGeneratedError, RetryError } from "ai";
+import { APICallError, NoOutputGeneratedError, Output, RetryError } from "ai";
 
 import {
   AGENT_HARD_TIMEOUT_MS,
@@ -21,12 +21,15 @@ import {
   redactSecrets,
 } from "@/lib/agents/errors";
 import {
+  extractionResultSchema,
   postProcessExtractedSkills,
   splitContentIntoChunks,
 } from "@/lib/agents/extract-skills";
 import {
   assembleLearningPath,
   extractGroundedSources,
+  gapAnalysisSchema,
+  learningPathPlanSchema,
   mergeRefreshedSteps,
   reconcileGaps,
   shouldDegradeWebSearchError,
@@ -899,4 +902,155 @@ test("executeWithRateLimit retries transient 503 errors, fails fast on 401, and 
 
 test("@firecrawl/anydoc native bindings load in Node.js", () => {
   assert.equal(typeof toMarkdownBytes, "function");
+});
+
+const FORBIDDEN_JSON_SCHEMA_KEYWORDS = new Set([
+  "minItems",
+  "maxItems",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "pattern",
+  "format",
+]);
+
+function findForbiddenSchemaKeywords(
+  node: unknown,
+  path: string = "$"
+): string[] {
+  if (!node || typeof node !== "object") return [];
+  if (Array.isArray(node)) {
+    return node.flatMap((item, idx) =>
+      findForbiddenSchemaKeywords(item, `${path}[${idx}]`)
+    );
+  }
+  const hits: string[] = [];
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (FORBIDDEN_JSON_SCHEMA_KEYWORDS.has(key)) {
+      hits.push(`${path}.${key}`);
+    }
+    hits.push(...findForbiddenSchemaKeywords(value, `${path}.${key}`));
+  }
+  return hits;
+}
+
+test("Gemini structured output schemas omit FSM-exploding array and numeric range constraints", async () => {
+  const schemas = [
+    { name: "extractionResultSchema", schema: extractionResultSchema },
+    { name: "gapAnalysisSchema", schema: gapAnalysisSchema },
+    { name: "learningPathPlanSchema", schema: learningPathPlanSchema },
+  ];
+
+  for (const { name, schema } of schemas) {
+    const responseFormat = await Output.object({ schema }).responseFormat;
+    assert.ok(
+      responseFormat && responseFormat.type === "json" && responseFormat.schema,
+      `${name} should emit json format with schema`
+    );
+    const hits = findForbiddenSchemaKeywords(responseFormat.schema);
+    assert.deepEqual(
+      hits,
+      [],
+      `${name} should not contain forbidden constraints, found: ${hits.join(", ")}`
+    );
+  }
+});
+
+test("postProcessExtractedSkills, reconcileGaps, and assembleLearningPath enforce bounds deterministically", () => {
+  // 1. postProcessExtractedSkills clamps and rounds out-of-range numeric levels
+  const extracted = postProcessExtractedSkills(
+    [
+      {
+        name: "Python",
+        level: 9,
+        levelConfidence: "high",
+        relatedTaxonomyParent: null,
+        evidence: "8 years backend systems",
+      },
+      {
+        name: "Docker",
+        level: 0.2,
+        levelConfidence: "medium",
+        relatedTaxonomyParent: null,
+        evidence: "Basic container intro",
+      },
+      {
+        name: "Kubernetes",
+        level: 3.6,
+        levelConfidence: "high",
+        relatedTaxonomyParent: null,
+        evidence: "Production cluster ops",
+      },
+    ],
+    "text"
+  );
+  assert.equal(extracted.find((s) => s.name === "Python")?.level, 5);
+  assert.equal(extracted.find((s) => s.name === "Docker")?.level, 1);
+  assert.equal(extracted.find((s) => s.name === "Kubernetes")?.level, 4);
+
+  // 2. reconcileGaps clamps requiredLevel and caps gaps at 10
+  const rawTargets = Array.from({ length: 13 }, (_, idx) => ({
+    skillName: `CustomSkill${idx + 1}`,
+    requiredLevel: idx === 0 ? 12 : idx === 1 ? -3 : 3.7,
+    rationale: `Reason ${idx + 1}`,
+    focusAreas: ["Topic A"],
+  }));
+  const gaps = reconcileGaps(rawTargets, []);
+  assert.equal(gaps.length, 10);
+  assert.equal(gaps[0].requiredLevel, 5);
+  assert.ok(gaps.every((g) => g.requiredLevel >= 1 && g.requiredLevel <= 5));
+  const clampedLow = reconcileGaps(
+    [
+      {
+        skillName: "Go",
+        requiredLevel: -2,
+        rationale: "Intro",
+        focusAreas: [],
+      },
+    ],
+    []
+  );
+  assert.equal(clampedLow[0].requiredLevel, 1);
+
+  // 3. assembleLearningPath filters blank titles, caps steps at 8, subSteps at 6, and clamps hours/levels
+  const rawSteps = Array.from({ length: 10 }, (_, stepIdx) => ({
+    title: stepIdx === 0 ? "   " : `Module ${stepIdx}`,
+    description: `Desc ${stepIdx}`,
+    targetSkill: `Skill${stepIdx}`,
+    targetLevel: stepIdx === 1 ? 9 : stepIdx === 2 ? 0 : 3.6,
+    estimatedHours: stepIdx === 3 ? 200 : 10,
+    resources: [],
+    subSteps:
+      stepIdx === 3
+        ? []
+        : Array.from({ length: 8 }, (__, subIdx) => ({
+            title: subIdx === 0 ? "  " : `Sub ${subIdx}`,
+            description: `Sub desc ${subIdx}`,
+            estimatedHours: subIdx === 1 ? 0.1 : subIdx === 2 ? 99 : 1.7,
+            resources: [],
+          })),
+  }));
+
+  const assembled = assembleLearningPath(
+    {
+      estimatedTimeline: "8 weeks",
+      steps: rawSteps,
+    },
+    []
+  );
+
+  // Blank step 0 filtered out; 9 non-blank remain -> capped to 8
+  assert.equal(assembled.steps.length, 8);
+  assert.equal(assembled.steps[0].title, "Module 1");
+  assert.equal(assembled.steps[0].targetLevel, 5);
+  assert.equal(assembled.steps[1].targetLevel, 1);
+  assert.equal(assembled.steps[2].targetLevel, 4);
+  // Step with 0 subSteps clamps fallback estimatedHours (200 -> 80)
+  assert.equal(assembled.steps[2].estimatedHours, 80);
+  // Blank subStep 0 filtered out; 7 non-blank remain -> capped to 6
+  assert.equal(assembled.steps[0].subSteps.length, 6);
+  assert.equal(assembled.steps[0].subSteps[0].estimatedHours, 0.5);
+  assert.equal(assembled.steps[0].subSteps[1].estimatedHours, 40);
+  assert.equal(assembled.steps[0].subSteps[2].estimatedHours, 1.5);
 });

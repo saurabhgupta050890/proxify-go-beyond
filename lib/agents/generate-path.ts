@@ -52,10 +52,9 @@ const gapCandidateSchema = z.object({
     ),
   requiredLevel: z
     .number()
-    .int()
-    .min(1)
-    .max(5)
-    .describe("Target proficiency level (1-5) required to achieve the goal."),
+    .describe(
+      "Target proficiency level (integer 1-5) required to achieve the goal."
+    ),
   rationale: z
     .string()
     .describe(
@@ -63,14 +62,13 @@ const gapCandidateSchema = z.object({
     ),
   focusAreas: z
     .array(z.string())
-    .max(5)
     .describe(
-      "Specific sub-topics or modules needed to reach requiredLevel, especially concrete advanced/specialized topics for skills the learner already has."
+      "Up to 5 specific sub-topics or modules needed to reach requiredLevel, especially concrete advanced/specialized topics for skills the learner already has."
     ),
 });
 
-const gapAnalysisSchema = z.object({
-  targetSkills: z.array(gapCandidateSchema).min(1).max(10),
+export const gapAnalysisSchema = z.object({
+  targetSkills: z.array(gapCandidateSchema),
 });
 
 const resourceSchema = z.object({
@@ -78,9 +76,7 @@ const resourceSchema = z.object({
   url: z
     .string()
     .nullable()
-    .describe(
-      "Verified stable official docs/course/channel URL or official YouTube/Coursera search URL; null for hands-on exercises."
-    ),
+    .describe("Verified URL, or null for hands-on exercises."),
   type: z.enum([
     "doc",
     "tutorial",
@@ -95,23 +91,23 @@ const resourceSchema = z.object({
 const subStepSchema = z.object({
   title: z.string(),
   description: z.string(),
-  estimatedHours: z.number().min(0.5).max(40),
-  resources: z.array(resourceSchema).max(3),
+  estimatedHours: z.number(),
+  resources: z.array(resourceSchema),
 });
 
 const stepSchema = z.object({
   title: z.string(),
   description: z.string(),
   targetSkill: z.string(),
-  targetLevel: z.number().int().min(1).max(5),
-  estimatedHours: z.number().min(1).max(80),
-  resources: z.array(resourceSchema).max(3),
-  subSteps: z.array(subStepSchema).min(2).max(6),
+  targetLevel: z.number(),
+  estimatedHours: z.number(),
+  resources: z.array(resourceSchema),
+  subSteps: z.array(subStepSchema),
 });
 
-const learningPathPlanSchema = z.object({
+export const learningPathPlanSchema = z.object({
   estimatedTimeline: z.string(),
-  steps: z.array(stepSchema).min(1).max(8),
+  steps: z.array(stepSchema),
 });
 
 export type RawGapCandidate = z.infer<typeof gapCandidateSchema>;
@@ -245,8 +241,18 @@ function sanitizeResources(
   return result;
 }
 
+function coerceSkillLevel(val: unknown): SkillLevel {
+  if (typeof val === "number" && Number.isFinite(val)) {
+    const clamped = Math.min(5, Math.max(1, Math.round(val)));
+    return normalizeSkillLevel(clamped);
+  }
+  return normalizeSkillLevel(val);
+}
+
 function roundHalfHour(hours: number): number {
-  return Math.max(0.5, Math.round(hours * 2) / 2);
+  if (!Number.isFinite(hours)) return 1;
+  const rounded = Math.round(hours * 2) / 2;
+  return Math.min(40, Math.max(0.5, rounded));
 }
 
 function cleanFocusAreas(areas?: string[]): string[] | undefined {
@@ -288,7 +294,7 @@ export function reconcileGaps(
     );
     if (!canonicalName) continue;
 
-    const requiredLevel = normalizeSkillLevel(target.requiredLevel);
+    const requiredLevel = coerceSkillLevel(target.requiredLevel);
     const key = canonicalName.toLowerCase();
     const existingTarget = dedupedTargets.get(key);
     const focusAreas = cleanFocusAreas(target.focusAreas);
@@ -328,11 +334,13 @@ export function reconcileGaps(
     });
   }
 
-  return reconciled.sort((a, b) => {
-    const statusDiff = GAP_STATUS_ORDER[a.status] - GAP_STATUS_ORDER[b.status];
-    if (statusDiff !== 0) return statusDiff;
-    return b.gapDelta - a.gapDelta;
-  });
+  return reconciled
+    .sort((a, b) => {
+      const statusDiff = GAP_STATUS_ORDER[a.status] - GAP_STATUS_ORDER[b.status];
+      if (statusDiff !== 0) return statusDiff;
+      return b.gapDelta - a.gapDelta;
+    })
+    .slice(0, 10);
 }
 
 /**
@@ -344,9 +352,16 @@ export function assembleLearningPath(
   gaps: SkillGapItem[],
   targetTimeline?: string
 ): GeneratedLearningPathOutput {
-  const steps: LearningStep[] = plan.steps.map((step, stepIdx) => {
+  const validSteps = plan.steps
+    .filter((step) => step.title.trim().length > 0)
+    .slice(0, 8);
+
+  const steps: LearningStep[] = validSteps.map((step, stepIdx) => {
     const { canonicalName } = resolveCanonicalSkillName(step.targetSkill);
-    const subSteps: LearningSubStep[] = step.subSteps.map((sub, subIdx) => ({
+    const validSubSteps = step.subSteps
+      .filter((sub) => sub.title.trim().length > 0)
+      .slice(0, 6);
+    const subSteps: LearningSubStep[] = validSubSteps.map((sub, subIdx) => ({
       id: crypto.randomUUID(),
       order: subIdx + 1,
       title: sub.title.trim(),
@@ -362,10 +377,13 @@ export function assembleLearningPath(
       (sum, sub) => sum + (sub.estimatedHours ?? 0),
       0
     );
+    const fallbackStepHours = Number.isFinite(step.estimatedHours)
+      ? Math.min(80, Math.max(1, Math.round(step.estimatedHours)))
+      : 4;
     const estimatedHours =
       subSteps.length > 0
         ? Math.max(1, Math.round(subStepHours))
-        : Math.max(1, Math.round(step.estimatedHours));
+        : fallbackStepHours;
 
     return {
       id: crypto.randomUUID(),
@@ -373,7 +391,7 @@ export function assembleLearningPath(
       title: step.title.trim(),
       description: step.description.trim(),
       targetSkill: canonicalName || step.targetSkill.trim(),
-      targetLevel: normalizeSkillLevel(step.targetLevel),
+      targetLevel: coerceSkillLevel(step.targetLevel),
       estimatedHours,
       resources: sanitizeResources(step.resources),
       subSteps,
@@ -611,6 +629,11 @@ export async function generateLearningPathAgent(
     });
 
     gaps = reconcileGaps(stage1.output.targetSkills, input.currentSkills);
+    if (gaps.length === 0) {
+      throw new Error(
+        "Gap analysis returned no target skills. Click Retry in Agent Activity to try again."
+      );
+    }
     const missingCount = gaps.filter((g) => g.status === "missing").length;
     const levelUpCount = gaps.filter((g) => g.status === "needs_level_up").length;
     const metCount = gaps.filter((g) => g.status === "met").length;
@@ -790,7 +813,7 @@ export async function generateLearningPathAgent(
     "You are an expert technical curriculum architect.",
     "Design a modular, granular learning path tailored to the learner's existing profile and verified gaps.",
     "GUIDELINES:",
-    "1. Modularity & Granularity: Divide the path into cohesive modules (typically 3-7 modules; or 1-5 remaining modules during a path refresh). Each module must contain 3-5 granular, concrete sub-steps ('things to learn and build') with realistic estimatedHours.",
+    "1. Modularity & Granularity: Divide the path into 1-8 cohesive modules (typically 3-7 modules; or 1-5 remaining modules during a path refresh). Each module must contain 2-6 (typically 3-5) granular, concrete sub-steps ('things to learn and build') with realistic positive estimatedHours and an integer targetLevel (1-5).",
     "2. Extra Granularity for Filling Gaps in Existing Skills (needs_level_up):",
     "   - When a module targets a skill where currentLevel > 0, DO NOT repeat introductory basics the learner already knows.",
     "   - Generate highly granular, targeted sub-steps (4-5 sub-steps) focused specifically on the gap's focusAreas and bridging from currentLevel to requiredLevel (e.g., specific advanced modules, internals, performance, error-handling, or architectural patterns for an already-known language or framework).",
@@ -896,6 +919,12 @@ export async function generateLearningPathAgent(
     usage: stage3Usage,
     output: stage3.output,
   });
+
+  if (stage3.output.steps.length === 0) {
+    throw new Error(
+      "Curriculum planner returned no learning modules. Click Retry in Agent Activity to try again."
+    );
+  }
 
   const subStepsCount = stage3.output.steps.reduce(
     (sum, s) => sum + s.subSteps.length,

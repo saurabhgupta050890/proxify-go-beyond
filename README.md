@@ -49,6 +49,8 @@ GOOGLE_GENERATIVE_AI_API_KEY=your_gemini_api_key_here
 # GEMINI_MODEL=gemini-flash-latest
 ```
 
+> **Note**: Check the rate limits of your plan for tools usage (web search). It can be disabled by setting `GEMINI_ENABLE_WEB_SEARCH` environment variable to `false`.
+
 > **Security Note:** `.env.local` is gitignored. Never commit API keys, tokens, or secrets into git or `data/store.json`.
 
 ### 3. Start the Development Server
