@@ -129,5 +129,5 @@
 - **Choice:** Stripped array `.min()`/`.max()` and numeric `.int()`/`.min()`/`.max()` constraints from `extractionResultSchema`, `gapAnalysisSchema`, and `learningPathPlanSchema`, enforced clamping/caps/empty-output guards in `postProcessExtractedSkills`, `reconcileGaps`, and `assembleLearningPath`, documented `GEMINI_ENABLE_WEB_SEARCH=false` in `README.md`, and added JSON Schema regression + bounds unit tests (19 passing).
 - **Why:** Preserves strict JSON structure guarantees across lighter/faster Gemini models (including when web search is disabled) without losing domain invariants. Trade-off: array lengths and numeric ranges are enforced after generation rather than during token decoding.
 - **Agent's role:** Diagnosed Zod v4 `.int()` implicit bounds and nested array unrolling via `Output.object().responseFormat`, updated schemas and post-processing, and added regression tests.
-- **Commits:** TBD
+- **Commits:** `057c60b`
 - **Looking back:** Separating wire-level structure from domain range clamping makes structured outputs portable across model tiers.
